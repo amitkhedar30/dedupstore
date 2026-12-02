@@ -1,0 +1,7 @@
+*.test
+*.out
+*.prof
+data/
+*.db
+*.log
+*.tmp
