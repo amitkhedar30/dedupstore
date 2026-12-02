@@ -1,7 +1,8 @@
-.PHONY: build test bench lint
+.PHONY: build test bench lint run
 
 build:
-	go build ./...
+	mkdir -p bin
+	go build -o bin/dedup ./cmd/dedup
 
 test:
 	go test -race ./...
