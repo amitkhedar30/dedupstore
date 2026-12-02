@@ -6,3 +6,4 @@ data/
 *.log
 *.tmpdedup
 bin/
+/dedup
