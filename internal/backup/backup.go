@@ -30,16 +30,21 @@ type Repo struct {
 	root    string // absolute path of the repository
 	chunks  *store.Store
 	snapDir string
+
+	// Progress, if set, is called about once a second during Backup, and once
+	// more with phase "syncing" before the final flush.
+	Progress func(phase string, st Stats)
 }
 
 // Stats describes what one Backup call did.
 type Stats struct {
-	Files        int   // regular files backed up
-	Skipped      int   // non-regular entries skipped (symlinks, devices, ...)
-	LogicalBytes int64 // total size of the backed-up files
-	Chunks       int   // chunks referenced by the snapshot
-	NewChunks    int   // chunks actually written (not already stored)
-	NewBytes     int64 // bytes actually written
+	Files        int           // regular files backed up
+	Skipped      int           // non-regular entries skipped (symlinks, devices, ...)
+	LogicalBytes int64         // total size of the backed-up files
+	Chunks       int           // chunks referenced by the snapshot
+	NewChunks    int           // chunks actually written (not already stored)
+	NewBytes     int64         // bytes actually written
+	CommitTime   time.Duration // time spent making new chunks durable
 }
 
 // OpenRepo opens (creating if needed) a repository in dir.
@@ -66,6 +71,14 @@ func within(parent, child string) bool {
 }
 
 // Backup stores every regular file under srcDir and returns the new snapshot ID.
+//
+// Order of operations (the crash-safety invariant):
+//  1. chunks are written to temp files,
+//  2. Commit makes every new chunk durable and visible,
+//  3. only then is the snapshot published.
+//
+// A crash can leave orphan chunks or temp files, but never a snapshot that
+// points at missing data.
 func (r *Repo) Backup(srcDir string) (string, Stats, error) {
 	var st Stats
 	absSrc, err := filepath.Abs(srcDir)
@@ -83,7 +96,11 @@ func (r *Repo) Backup(srcDir string) (string, Stats, error) {
 		return "", st, fmt.Errorf("backup: repository %s is inside the source directory", r.root)
 	}
 
+	batch := r.chunks.NewBatch()
+	defer batch.Abort() // removes leftover temp files on early return; no-op after Commit
+
 	snap := &manifest.Snapshot{Version: manifest.Version, Created: time.Now().UTC()}
+	last := time.Now()
 	err = filepath.WalkDir(absSrc, func(p string, d fs.DirEntry, werr error) error {
 		if werr != nil {
 			return werr
@@ -99,16 +116,29 @@ func (r *Repo) Backup(srcDir string) (string, Stats, error) {
 		if err != nil {
 			return err
 		}
-		f, err := r.backupFile(p, rel, &st)
+		f, err := r.backupFile(batch, p, rel, &st)
 		if err != nil {
 			return err
 		}
 		snap.Files = append(snap.Files, f)
+		if r.Progress != nil && time.Since(last) >= time.Second {
+			r.Progress("backing up", st)
+			last = time.Now()
+		}
 		return nil
 	})
 	if err != nil {
 		return "", st, err
 	}
+
+	if r.Progress != nil {
+		r.Progress("syncing", st)
+	}
+	start := time.Now()
+	if err := batch.Commit(); err != nil {
+		return "", st, err
+	}
+	st.CommitTime = time.Since(start)
 
 	// Every chunk is durable by now, so it is safe to publish the snapshot.
 	id, err := r.saveSnapshot(snap)
@@ -118,7 +148,7 @@ func (r *Repo) Backup(srcDir string) (string, Stats, error) {
 	return id, st, nil
 }
 
-func (r *Repo) backupFile(path, rel string, st *Stats) (manifest.File, error) {
+func (r *Repo) backupFile(b *store.Batch, path, rel string, st *Stats) (manifest.File, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return manifest.File{}, err
@@ -139,7 +169,7 @@ func (r *Repo) backupFile(path, rel string, st *Stats) (manifest.File, error) {
 		if err != nil {
 			return manifest.File{}, fmt.Errorf("chunking %s: %w", rel, err)
 		}
-		created, err := r.chunks.Put(ch.Hash, ch.Data)
+		created, err := b.Put(ch.Hash, ch.Data)
 		if err != nil {
 			return manifest.File{}, fmt.Errorf("storing chunk of %s: %w", rel, err)
 		}

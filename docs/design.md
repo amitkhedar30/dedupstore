@@ -32,3 +32,15 @@
 - The 679:1 ratio counts new chunk bytes only. Including the 25 MB manifest, backup 2 added about 27 MB for 1.3 GiB of source files, roughly 50:1.
 - Restore of snapshot 2: every regular file is byte-identical. `diff -rq` shows only entries present in the source and absent from the restore (52 lines): the 63 skipped symlinks, where two directories that contain only symlinks (scripts/dtc/include-prefixes and selftests/powerpc/vphn/asm) are reported as one line each because the tool does not create directories that hold no regular files. No content differences, nothing extra in the restored tree.
 - Known gaps: symlinks, directories without regular files, ownership and mtimes are not recorded; no progress output; manifest encoding is verbose.
+
+## Experiment: group commit for chunk writes
+- Subset benchmark: 128 MB apparent size, 7,428 files (fs, net, sound, kernel from linux-6.6.10), 18,980 chunks (18,966 new), fresh repository each run, warm file cache.
+- Baseline (per chunk: write, fsync, rename, fsync dir): 83.0 s, 80.6 s, 81.8 s, median 81.8 s, about 4.3 ms per new chunk.
+- Note: the full kernel run took about 22 ms per new chunk, so per-chunk cost grows with repository size; cause not yet identified.
+
+- Group commit (write temp files, then fsync all, rename all, fsync each directory once): 36.7 s, 36.4 s, 36.5 s, median 36.5 s, about 1.9 ms per new chunk. That is 2.2x faster than the baseline's 81.8 s median.
+- Commit phase: 32.4 s in the visible run, so about 89% of the remaining time is still waiting on the ~19k sequential file fsyncs. Everything else (read, chunk, hash, write temp files) is about 4 s.
+- Restore of the snapshot is byte-identical to the source (no differences; the subset contains no symlinks).
+- Invariant kept: a chunk file with its final name always has durable contents; the snapshot is published only after Commit.
+- Why not simply drop the fsyncs: rename-before-fsync can leave a final-named file with partial contents after power loss, which later backups would trust and skip.
+- Next experiments: parallel fsyncs in Commit; then packing chunks into container files so there are far fewer files to sync.
