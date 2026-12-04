@@ -26,3 +26,9 @@
 - Invariant: all chunks are fsync'd before the snapshot file is published, so a crash can leave orphan chunks (reclaimed later by GC) but never a snapshot with missing data.
 - Restore verifies every chunk hash, validates the manifest (sizes, safe paths), and never overwrites existing files.
 - Known gaps: empty directories, symlinks, ownership and mtimes are not recorded yet.
+
+- On disk (du): v1 1.5G, v2 1.5G, repository 1.7G. Apparent size of the repository is 1.2G, so about 40% of the on-disk figure is filesystem block rounding on ~183k small chunk files.
+- Snapshot manifests are 25 MB each (JSON, 64-char hex hashes, ~197k chunk refs and ~81.7k file entries per snapshot).
+- The 679:1 ratio counts new chunk bytes only. Including the 25 MB manifest, backup 2 added about 27 MB for 1.3 GiB of source files, roughly 50:1.
+- Restore of snapshot 2: every regular file is byte-identical. `diff -rq` shows only entries present in the source and absent from the restore (52 lines): the 63 skipped symlinks, where two directories that contain only symlinks (scripts/dtc/include-prefixes and selftests/powerpc/vphn/asm) are reported as one line each because the tool does not create directories that hold no regular files. No content differences, nothing extra in the restored tree.
+- Known gaps: symlinks, directories without regular files, ownership and mtimes are not recorded; no progress output; manifest encoding is verbose.
