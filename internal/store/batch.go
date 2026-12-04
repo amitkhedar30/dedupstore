@@ -4,15 +4,28 @@ import (
 	"crypto/sha256"
 	"os"
 	"path/filepath"
+	"strconv"
+	"sync"
 )
+
+// syncWorkers is how many temp files Commit fsyncs concurrently.
+// It can be overridden with DEDUP_SYNC_WORKERS for experiments.
+var syncWorkers = envInt("DEDUP_SYNC_WORKERS", 64)
+
+func envInt(name string, def int) int {
+	if v, err := strconv.Atoi(os.Getenv(name)); err == nil && v > 0 {
+		return v
+	}
+	return def
+}
 
 // Batch writes many chunks and makes them durable together in Commit.
 //
 // Invariant: a file with a chunk's final name always has durable contents.
-// Put writes to a temp file with no fsync. Commit fsyncs every temp file,
-// then renames them all into place, then fsyncs each directory once.
-// A crash before Commit completes leaves only *.tmpdedup files, never a
-// final-named chunk with missing data.
+// Put writes to a temp file with no fsync. Commit fsyncs every temp file
+// (concurrently), then renames them all into place, then fsyncs each
+// directory once. A crash before Commit completes leaves only *.tmpdedup
+// files, never a final-named chunk with missing data.
 //
 // A Batch is not safe for concurrent use.
 type Batch struct {
@@ -70,10 +83,12 @@ func (b *Batch) Put(h Hash, data []byte) (bool, error) {
 // Commit makes every chunk in the batch durable and visible.
 func (b *Batch) Commit() error {
 	// 1. Make all data durable while still under temp names.
-	for _, h := range b.order {
-		if err := syncFile(b.pending[h]); err != nil {
-			return err
-		}
+	paths := make([]string, len(b.order))
+	for i, h := range b.order {
+		paths[i] = b.pending[h]
+	}
+	if err := syncAll(paths, syncWorkers); err != nil {
+		return err
 	}
 	// 2. Publish under the final names.
 	dirs := make(map[string]struct{})
@@ -103,6 +118,42 @@ func (b *Batch) Abort() {
 	}
 	b.pending = make(map[Hash]string)
 	b.order = nil
+}
+
+// syncAll fsyncs every path using up to `workers` goroutines. It returns the
+// first error, but only after all workers have finished, so no goroutine is
+// left running when it returns.
+func syncAll(paths []string, workers int) error {
+	if workers < 1 {
+		workers = 1
+	}
+	jobs := make(chan string)
+	var (
+		wg    sync.WaitGroup
+		mu    sync.Mutex
+		first error
+	)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for p := range jobs {
+				if err := syncFile(p); err != nil {
+					mu.Lock()
+					if first == nil {
+						first = err
+					}
+					mu.Unlock()
+				}
+			}
+		}()
+	}
+	for _, p := range paths {
+		jobs <- p
+	}
+	close(jobs)
+	wg.Wait()
+	return first
 }
 
 func syncFile(path string) error {

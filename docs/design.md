@@ -39,8 +39,37 @@
 - Note: the full kernel run took about 22 ms per new chunk, so per-chunk cost grows with repository size; cause not yet identified.
 
 - Group commit (write temp files, then fsync all, rename all, fsync each directory once): 36.7 s, 36.4 s, 36.5 s, median 36.5 s, about 1.9 ms per new chunk. That is 2.2x faster than the baseline's 81.8 s median.
-- Commit phase: 32.4 s in the visible run, so about 89% of the remaining time is still waiting on the ~19k sequential file fsyncs. Everything else (read, chunk, hash, write temp files) is about 4 s.
+- - Commit phase: 32.4 s in the visible run, which accounts for nearly all of the 36.4 s total. The rest (read, chunk, hash, write temp files) is at most about 2.9 s, because that is the whole backup time with 64 parallel fsyncs.Everything else (read, chunk, hash, write temp files) is about 4 s.
 - Restore of the snapshot is byte-identical to the source (no differences; the subset contains no symlinks).
 - Invariant kept: a chunk file with its final name always has durable contents; the snapshot is published only after Commit.
 - Why not simply drop the fsyncs: rename-before-fsync can leave a final-named file with partial contents after power loss, which later backups would trust and skip.
 - Next experiments: parallel fsyncs in Commit; then packing chunks into container files so there are far fewer files to sync.
+
+## Experiment: parallel fsyncs in Commit
+- Same subset (128 MB, 7,428 files, 18,966 new chunks), median of 3, fresh repository, warm cache. All temp files are still synced before any rename, so the invariant is unchanged.
+
+| Fsync workers | Median | Per new chunk | vs baseline |
+|---|---|---|---|
+| baseline (per-chunk fsync) | 81.8 s | 4.31 ms | 1.0x |
+| 1 | 36.4 s | 1.92 ms | 2.2x |
+| 4 | 19.5 s | 1.03 ms | 4.2x |
+| 16 | 7.7 s | 0.40 ms | 10.7x |
+| 64 | 2.9 s | 0.15 ms | 28.2x |
+
+- Scaling is sub-linear and had not flattened at 64 workers (cause not identified).
+- Restore after the parallel-fsync run is byte-identical to the source.
+- Caveats: one machine (i5-12450H, WSL2 on a virtual disk, one run of 3 per setting). WSL2 cannot demonstrate power-loss durability, so these numbers measure speed under the same ordering guarantees, not crash behavior.
+
+## Experiment: worker sweep and full-tree rerun
+- Subset sweep continued (median of 3): 64 workers 2.90 s, 128 workers 2.77 s, 256 workers 2.52 s. Gains past 64 are small and within noise, so the default is 64.
+- Full kernel trees, same machine, 64 fsync workers, one run each (cache state not controlled):
+
+| | Before | After | Speedup |
+|---|---|---|---|
+| Backup 1 (6.6.10, 183,245 new chunks, 1.1 GiB new) | 68 m 38 s | 43.3 s (commit phase 10.4 s) | about 95x |
+| Backup 2 (6.6.11, 218 new chunks, 1.9 MiB new) | 30.2 s | 20.5 s (commit phase 47 ms) | 1.5x |
+
+- Per new chunk: about 22 ms before, about 0.24 ms after, compared with 0.15 ms on the subset. Before the change, per-chunk cost differed 5x between the subset and the full tree.
+- The commit phase is now about a quarter of backup 1's time. The remaining time (reading, chunking, hashing, temp-file writes) has not been profiled.
+- Limitation: Backup keeps all new chunks as temp files until a single Commit at the end (about 183k temp files, 1.1 GiB, on the full tree). Needs bounded batches, with stale *.tmpdedup cleanup in GC.
+- Restore of the full snapshot 2: all regular files byte-identical (check: 0 differing lines).
