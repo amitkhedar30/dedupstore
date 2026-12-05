@@ -4,6 +4,7 @@ package nodeserver
 import (
 	"context"
 	"errors"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -16,6 +17,9 @@ import (
 // MaxMsgBytes is the largest gRPC message a node accepts or sends.
 // Clients must keep every request below it.
 const MaxMsgBytes = 16 << 20
+
+// maxListPage caps how many hashes one List call returns.
+const maxListPage = 16384
 
 type server struct {
 	pb.UnimplementedChunkNodeServer
@@ -38,6 +42,8 @@ func toHash(b []byte) (store.Hash, error) {
 	return h, nil
 }
 
+// Has reports which chunks are stored. With Touch set, each chunk found is
+// also marked as just used, so garbage collection keeps it for the grace period.
 func (sv *server) Has(ctx context.Context, req *pb.HasRequest) (*pb.HasResponse, error) {
 	resp := &pb.HasResponse{Present: make([]bool, len(req.Hashes))}
 	for i, hb := range req.Hashes {
@@ -45,7 +51,12 @@ func (sv *server) Has(ctx context.Context, req *pb.HasRequest) (*pb.HasResponse,
 		if err != nil {
 			return nil, err
 		}
-		ok, err := sv.s.Has(h)
+		var ok bool
+		if req.Touch {
+			ok, err = sv.s.Touch(h)
+		} else {
+			ok, err = sv.s.Has(h)
+		}
 		if err != nil {
 			return nil, status.Error(codes.Internal, err.Error())
 		}
@@ -133,5 +144,71 @@ func (sv *server) Verify(ctx context.Context, req *pb.VerifyRequest) (*pb.Verify
 		}
 		resp.Statuses[i] = toPBStatus(st)
 	}
+	return resp, nil
+}
+
+// List returns one page of chunk hashes in hash order.
+func (sv *server) List(ctx context.Context, req *pb.ListRequest) (*pb.ListResponse, error) {
+	limit := int(req.Limit)
+	if limit <= 0 || limit > maxListPage {
+		limit = maxListPage
+	}
+	var after *store.Hash
+	if len(req.After) > 0 {
+		h, err := toHash(req.After)
+		if err != nil {
+			return nil, err
+		}
+		after = &h
+	}
+	hashes, more, err := sv.s.List(after, limit)
+	if err != nil {
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	resp := &pb.ListResponse{Hashes: make([][]byte, len(hashes)), More: more}
+	for i := range hashes {
+		h := hashes[i]
+		resp.Hashes[i] = h[:]
+	}
+	return resp, nil
+}
+
+func toPBDelete(s store.DeleteStatus) pb.DeleteStatus {
+	switch s {
+	case store.DeleteDeleted:
+		return pb.DeleteStatus_DELETE_STATUS_DELETED
+	case store.DeleteTooYoung:
+		return pb.DeleteStatus_DELETE_STATUS_TOO_YOUNG
+	default:
+		return pb.DeleteStatus_DELETE_STATUS_MISSING
+	}
+}
+
+// DeleteOld deletes each chunk only if it is at least MinAgeMs old by this
+// node's own clock. The age check and the delete are atomic with respect to Has
+// with Touch set.
+func (sv *server) DeleteOld(ctx context.Context, req *pb.DeleteOldRequest) (*pb.DeleteOldResponse, error) {
+	if req.MinAgeMs < 0 {
+		return nil, status.Error(codes.InvalidArgument, "min_age_ms must not be negative")
+	}
+	minAge := time.Duration(req.MinAgeMs) * time.Millisecond
+	resp := &pb.DeleteOldResponse{Statuses: make([]pb.DeleteStatus, len(req.Hashes))}
+	var freed int64
+	for i, hb := range req.Hashes {
+		if err := ctx.Err(); err != nil {
+			return nil, status.FromContextError(err).Err()
+		}
+		h, err := toHash(hb)
+		if err != nil {
+			return nil, err
+		}
+		st, size, err := sv.s.DeleteOld(h, minAge)
+		if err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		resp.Statuses[i] = toPBDelete(st)
+		freed += size
+	}
+	resp.FreedBytes = uint64(freed)
 	return resp, nil
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 )
 
 var (
@@ -24,6 +25,11 @@ type Hash = [32]byte
 // Store keeps chunks on disk, one file per chunk, named by hash.
 type Store struct {
 	root string
+
+	// mu makes "refresh this chunk's modification time" (Touch) and "delete
+	// this chunk if it is old enough" (DeleteOld) atomic with respect to each
+	// other. See gc.go.
+	mu sync.Mutex
 }
 
 // Open opens (creating if needed) a chunk store rooted at dir.

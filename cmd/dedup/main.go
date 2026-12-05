@@ -122,6 +122,10 @@ func run(args []string) error {
 		return runRestore(repo, args[2], args[3])
 	case "cluster-scrub":
 		return runScrub(args[1:])
+	case "gc":
+		return runGC(args[1:])
+	case "delete-snapshot":
+		return runDeleteSnapshot(args[1:])
 	default:
 		return usageErr()
 	}
@@ -142,6 +146,12 @@ func openClusterRepo(repoDir, nodeSpec string) (*backup.Repo, func(), error) {
 		closeNodes()
 		return nil, nil, err
 	}
+	maxBackup, err := maxBackupFromEnv()
+	if err != nil {
+		closeNodes()
+		return nil, nil, err
+	}
+	repo.MaxDuration = maxBackup
 	return repo, closeNodes, nil
 }
 

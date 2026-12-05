@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/amitkhedar30/dedupstore/internal/store"
 )
@@ -26,18 +27,28 @@ type Chunk struct {
 // does a gRPC client.
 type Node interface {
 	ID() string
+	// Has reports whether the node holds the chunk. It is read-only.
 	Has(h store.Hash) (bool, error)
-	// HasBatch answers for every hash, in order, in one round trip.
+	// HasBatch is the existence check writers use: it answers for every hash,
+	// in order, in one round trip, and refreshes the modification time of each
+	// chunk it reports present. That marks the chunk as just used, so garbage
+	// collection leaves it alone for the grace period.
 	HasBatch(hashes []store.Hash) ([]bool, error)
 	// PutBatch stores the chunks durably: when it returns nil, every chunk
 	// is on disk and survives a crash.
 	PutBatch(chunks []Chunk) error
 	// Get returns the chunk, verifying its hash.
-	// Get returns the chunk, verifying its hash.
 	Get(h store.Hash) ([]byte, error)
 	// Verify re-reads and re-hashes the chunks on the node. With quarantine
 	// set, corrupt chunk files are moved aside.
 	Verify(hashes []store.Hash, quarantine bool) ([]store.Status, error)
+	// List returns up to limit chunk hashes in hash order, strictly after
+	// `after` (from the start if nil), and whether more remain.
+	List(after *store.Hash, limit int) ([]store.Hash, bool, error)
+	// DeleteOld deletes each chunk only if it is at least minAge old by the
+	// node's own clock, atomically with respect to HasBatch. It returns the
+	// result for each chunk and the number of bytes freed.
+	DeleteOld(hashes []store.Hash, minAge time.Duration) ([]store.DeleteStatus, int64, error)
 }
 
 // LocalNode is a Node backed by a local chunk store.
@@ -58,7 +69,7 @@ func (n *LocalNode) Get(h store.Hash) ([]byte, error) { return n.s.Get(h) }
 func (n *LocalNode) HasBatch(hashes []store.Hash) ([]bool, error) {
 	out := make([]bool, len(hashes))
 	for i, h := range hashes {
-		ok, err := n.s.Has(h)
+		ok, err := n.s.Touch(h)
 		if err != nil {
 			return nil, err
 		}

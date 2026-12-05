@@ -23,6 +23,10 @@ const (
 	minChunk = 2 << 10
 	avgChunk = 8 << 10
 	maxChunk = 64 << 10
+	// DefaultMaxBackup is how long a backup into a cluster may run before it
+	// refuses to publish its snapshot. It is half of the default 24h garbage
+	// collection grace period.
+	DefaultMaxBackup = 12 * time.Hour
 )
 
 // Repo is a backup repository: a chunk store plus a directory of snapshots.
@@ -34,6 +38,11 @@ type Repo struct {
 	// Progress, if set, is called about once a second during Backup, and once
 	// more with phase "syncing" before the final flush.
 	Progress func(phase string, st Stats)
+
+	// MaxDuration is how long Backup may run before it refuses to publish its
+	// snapshot. Garbage collection is only safe against a running backup if
+	// the grace period is at least twice this. Zero means no limit.
+	MaxDuration time.Duration
 }
 
 // Stats describes what one Backup call did.
@@ -59,7 +68,12 @@ func OpenRepo(dir string) (*Repo, error) {
 	if err != nil {
 		return nil, err
 	}
-	return OpenRepoWithChunks(root, store.LocalChunks{S: local})
+	r, err := OpenRepoWithChunks(root, store.LocalChunks{S: local})
+	if err != nil {
+		return nil, err
+	}
+	r.MaxDuration = 0 // a local repository has no garbage collector, so no time limit applies
+	return r, nil
 }
 
 // OpenRepoWithChunks opens a repository whose snapshots live in dir but whose
@@ -73,7 +87,7 @@ func OpenRepoWithChunks(dir string, cs store.ChunkStore) (*Repo, error) {
 	if err := os.MkdirAll(snapDir, 0o755); err != nil {
 		return nil, err
 	}
-	return &Repo{root: root, chunks: cs, snapDir: snapDir}, nil
+	return &Repo{root: root, chunks: cs, snapDir: snapDir, MaxDuration: DefaultMaxBackup}, nil
 }
 
 // within reports whether child is parent itself or inside it.
@@ -93,6 +107,7 @@ func within(parent, child string) bool {
 // points at missing data.
 func (r *Repo) Backup(srcDir string) (string, Stats, error) {
 	var st Stats
+	started := time.Now()
 	absSrc, err := filepath.Abs(srcDir)
 	if err != nil {
 		return "", st, err
@@ -144,7 +159,7 @@ func (r *Repo) Backup(srcDir string) (string, Stats, error) {
 		return "", st, err
 	}
 
-		if r.Progress != nil {
+	if r.Progress != nil {
 		st.NewChunks, st.NewBytes = batch.Written()
 		r.Progress("syncing", st)
 	}
@@ -154,6 +169,16 @@ func (r *Repo) Backup(srcDir string) (string, Stats, error) {
 	}
 	st.CommitTime = time.Since(start)
 	st.NewChunks, st.NewBytes = batch.Written() // final, exact counts
+
+	// Chunks this backup found already stored were touched when it checked
+	// them, and the new ones were written during the run. Garbage collection
+	// only deletes chunks at least one grace period old and stops itself after
+	// half of that, so a snapshot is safe to publish only if this run took
+	// less than half the grace period.
+	if r.MaxDuration > 0 && time.Since(started) >= r.MaxDuration {
+		return "", st, fmt.Errorf("backup: this run took %v, at least the allowed %v (half the garbage collection grace period), so chunks it relied on may have been collected; no snapshot was published. Run it again: data already stored is not rewritten",
+			time.Since(started).Round(time.Second), r.MaxDuration)
+	}
 
 	// Every chunk is durable by now, so it is safe to publish the snapshot.
 	id, err := r.saveSnapshot(snap)
@@ -184,7 +209,7 @@ func (r *Repo) backupFile(b store.BatchWriter, path, rel string, st *Stats) (man
 		if err != nil {
 			return manifest.File{}, fmt.Errorf("chunking %s: %w", rel, err)
 		}
-				if err := b.Add(ch.Hash, ch.Data); err != nil {
+		if err := b.Add(ch.Hash, ch.Data); err != nil {
 			return manifest.File{}, fmt.Errorf("storing chunk of %s: %w", rel, err)
 		}
 		mf.Chunks = append(mf.Chunks, manifest.ChunkRef{Hash: manifest.Hash(ch.Hash), Size: ch.Size})

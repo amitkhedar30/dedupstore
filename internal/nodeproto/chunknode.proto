@@ -6,6 +6,9 @@ option go_package = "github.com/amitkhedar30/dedupstore/internal/nodeproto";
 
 service ChunkNode {
   // Has reports, for each hash, whether this node stores that chunk.
+  // With touch set, every chunk found is also marked as just used
+  // (its modification time is refreshed), which keeps garbage collection
+  // away from it for the grace period.
   rpc Has(HasRequest) returns (HasResponse);
   // PutBatch stores chunks durably: on success every chunk is on disk.
   rpc PutBatch(PutBatchRequest) returns (PutBatchResponse);
@@ -14,9 +17,18 @@ service ChunkNode {
   // Verify re-reads and re-hashes stored chunks on the node. With
   // quarantine set, corrupt chunk files are moved aside.
   rpc Verify(VerifyRequest) returns (VerifyResponse);
+  // List returns chunk hashes in hash order, strictly after `after`.
+  rpc List(ListRequest) returns (ListResponse);
+  // DeleteOld deletes each chunk only if it is at least min_age_ms old by
+  // this node's own clock. The age check and the delete are atomic with
+  // respect to Has(touch).
+  rpc DeleteOld(DeleteOldRequest) returns (DeleteOldResponse);
 }
 
-message HasRequest { repeated bytes hashes = 1; }
+message HasRequest {
+  repeated bytes hashes = 1;
+  bool touch = 2;
+}
 message HasResponse { repeated bool present = 1; }
 
 message Chunk {
@@ -40,3 +52,27 @@ message VerifyRequest {
   bool quarantine = 2;
 }
 message VerifyResponse { repeated ChunkStatus statuses = 1; }
+
+message ListRequest {
+  bytes after = 1;   // empty: start from the beginning
+  uint32 limit = 2;  // 0: server default
+}
+message ListResponse {
+  repeated bytes hashes = 1;
+  bool more = 2;
+}
+
+enum DeleteStatus {
+  DELETE_STATUS_DELETED = 0;
+  DELETE_STATUS_TOO_YOUNG = 1;
+  DELETE_STATUS_MISSING = 2;
+}
+
+message DeleteOldRequest {
+  repeated bytes hashes = 1;
+  int64 min_age_ms = 2;
+}
+message DeleteOldResponse {
+  repeated DeleteStatus statuses = 1;
+  uint64 freed_bytes = 2;
+}

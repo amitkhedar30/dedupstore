@@ -19,10 +19,16 @@ import (
 const (
 	maxMsgBytes     = 16 << 20 // must match nodeserver.MaxMsgBytes
 	maxRPCPayload   = 8 << 20  // chunk bytes sent per PutBatch call
-	hasTimeout      = 5 * time.Second
-	getTimeout      = 10 * time.Second
-	putTimeout      = 60 * time.Second
-	maxHashesPerRPC = 16384 // hashes per Has call (about 512 KiB)
+	maxHashesPerRPC = 16384    // hashes per Has call (about 512 KiB)
+	maxVerifyPerRPC = 4096     // hashes per Verify call
+	maxDeletePerRPC = 4096     // hashes per DeleteOld call
+
+	hasTimeout    = 30 * time.Second
+	getTimeout    = 10 * time.Second
+	putTimeout    = 60 * time.Second
+	verifyTimeout = 2 * time.Minute
+	listTimeout   = 30 * time.Second
+	deleteTimeout = 60 * time.Second
 )
 
 // RemoteNode is a Node served by a "dedup node" process over gRPC.
@@ -63,12 +69,12 @@ func (n *RemoteNode) mapErr(err error) error {
 	}
 }
 
-// HasBatch asks the node about many hashes, one round trip per 16,384.
-func (n *RemoteNode) HasBatch(hashes []store.Hash) ([]bool, error) {
+// has asks the node about many hashes, one round trip per maxHashesPerRPC.
+func (n *RemoteNode) has(hashes []store.Hash, touch bool) ([]bool, error) {
 	out := make([]bool, 0, len(hashes))
 	for start := 0; start < len(hashes); start += maxHashesPerRPC {
 		end := min(start+maxHashesPerRPC, len(hashes))
-		req := &pb.HasRequest{Hashes: make([][]byte, 0, end-start)}
+		req := &pb.HasRequest{Touch: touch, Hashes: make([][]byte, 0, end-start)}
 		for i := start; i < end; i++ {
 			h := hashes[i]
 			req.Hashes = append(req.Hashes, h[:])
@@ -87,8 +93,15 @@ func (n *RemoteNode) HasBatch(hashes []store.Hash) ([]bool, error) {
 	return out, nil
 }
 
+// HasBatch is the writers' existence check: it also refreshes the modification
+// time of every chunk found, so garbage collection will not remove it.
+func (n *RemoteNode) HasBatch(hashes []store.Hash) ([]bool, error) {
+	return n.has(hashes, true)
+}
+
+// Has is a read-only existence check; it does not touch the chunk.
 func (n *RemoteNode) Has(h store.Hash) (bool, error) {
-	got, err := n.HasBatch([]store.Hash{h})
+	got, err := n.has([]store.Hash{h}, false)
 	if err != nil {
 		return false, err
 	}
@@ -141,39 +154,6 @@ func (n *RemoteNode) Get(h store.Hash) ([]byte, error) {
 	return resp.Data, nil
 }
 
-// DialNodes connects to every node in spec, which looks like
-// "node0=127.0.0.1:7001,node1=127.0.0.1:7002". The returned function closes
-// all connections. Node IDs feed the placement hash, so keep them stable.
-func DialNodes(spec string) ([]Node, func(), error) {
-	var nodes []Node
-	var remotes []*RemoteNode
-	closeAll := func() {
-		for _, r := range remotes {
-			_ = r.Close()
-		}
-	}
-	for _, part := range strings.Split(spec, ",") {
-		id, addr, ok := strings.Cut(strings.TrimSpace(part), "=")
-		if !ok || id == "" || addr == "" {
-			closeAll()
-			return nil, nil, fmt.Errorf("bad node %q, want id=host:port", part)
-		}
-		r, err := NewRemoteNode(id, addr)
-		if err != nil {
-			closeAll()
-			return nil, nil, err
-		}
-		remotes = append(remotes, r)
-		nodes = append(nodes, r)
-	}
-	return nodes, closeAll, nil
-}
-
-const (
-	maxVerifyPerRPC = 4096 // hashes per Verify call
-	verifyTimeout   = 2 * time.Minute
-)
-
 // Verify asks the node to re-read and re-hash chunks locally.
 func (n *RemoteNode) Verify(hashes []store.Hash, quarantine bool) ([]store.Status, error) {
 	out := make([]store.Status, 0, len(hashes))
@@ -207,4 +187,96 @@ func (n *RemoteNode) Verify(hashes []store.Hash, quarantine bool) ([]store.Statu
 		}
 	}
 	return out, nil
+}
+
+// List returns one page of the node's chunk hashes in hash order.
+func (n *RemoteNode) List(after *store.Hash, limit int) ([]store.Hash, bool, error) {
+	if limit <= 0 {
+		return nil, false, fmt.Errorf("node %s: List limit must be positive", n.id)
+	}
+	req := &pb.ListRequest{Limit: uint32(limit)}
+	if after != nil {
+		a := *after
+		req.After = a[:]
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), listTimeout)
+	defer cancel()
+	resp, err := n.cl.List(ctx, req)
+	if err != nil {
+		return nil, false, n.mapErr(err)
+	}
+	out := make([]store.Hash, len(resp.Hashes))
+	for i, hb := range resp.Hashes {
+		if len(hb) != len(out[i]) {
+			return nil, false, fmt.Errorf("node %s: List returned a %d-byte hash", n.id, len(hb))
+		}
+		copy(out[i][:], hb)
+	}
+	return out, resp.More, nil
+}
+
+// DeleteOld asks the node to delete each chunk only if it is old enough by the
+// node's own clock.
+func (n *RemoteNode) DeleteOld(hashes []store.Hash, minAge time.Duration) ([]store.DeleteStatus, int64, error) {
+	out := make([]store.DeleteStatus, 0, len(hashes))
+	var freed int64
+	for start := 0; start < len(hashes); start += maxDeletePerRPC {
+		end := min(start+maxDeletePerRPC, len(hashes))
+		req := &pb.DeleteOldRequest{MinAgeMs: minAge.Milliseconds(), Hashes: make([][]byte, 0, end-start)}
+		for i := start; i < end; i++ {
+			h := hashes[i]
+			req.Hashes = append(req.Hashes, h[:])
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), deleteTimeout)
+		resp, err := n.cl.DeleteOld(ctx, req)
+		cancel()
+		if err != nil {
+			return nil, 0, n.mapErr(err)
+		}
+		if len(resp.Statuses) != end-start {
+			return nil, 0, fmt.Errorf("node %s: DeleteOld returned %d answers for %d hashes", n.id, len(resp.Statuses), end-start)
+		}
+		for _, s := range resp.Statuses {
+			switch s {
+			case pb.DeleteStatus_DELETE_STATUS_DELETED:
+				out = append(out, store.DeleteDeleted)
+			case pb.DeleteStatus_DELETE_STATUS_TOO_YOUNG:
+				out = append(out, store.DeleteTooYoung)
+			case pb.DeleteStatus_DELETE_STATUS_MISSING:
+				out = append(out, store.DeleteMissing)
+			default:
+				return nil, 0, fmt.Errorf("node %s: unknown delete status %v", n.id, s)
+			}
+		}
+		freed += int64(resp.FreedBytes)
+	}
+	return out, freed, nil
+}
+
+// DialNodes connects to every node in spec, which looks like
+// "node0=127.0.0.1:7001,node1=127.0.0.1:7002". The returned function closes
+// all connections. Node IDs feed the placement hash, so keep them stable.
+func DialNodes(spec string) ([]Node, func(), error) {
+	var nodes []Node
+	var remotes []*RemoteNode
+	closeAll := func() {
+		for _, r := range remotes {
+			_ = r.Close()
+		}
+	}
+	for _, part := range strings.Split(spec, ",") {
+		id, addr, ok := strings.Cut(strings.TrimSpace(part), "=")
+		if !ok || id == "" || addr == "" {
+			closeAll()
+			return nil, nil, fmt.Errorf("bad node %q, want id=host:port", part)
+		}
+		r, err := NewRemoteNode(id, addr)
+		if err != nil {
+			closeAll()
+			return nil, nil, err
+		}
+		remotes = append(remotes, r)
+		nodes = append(nodes, r)
+	}
+	return nodes, closeAll, nil
 }
