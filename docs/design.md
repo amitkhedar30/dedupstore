@@ -73,3 +73,12 @@
 - The commit phase is now about a quarter of backup 1's time. The remaining time (reading, chunking, hashing, temp-file writes) has not been profiled.
 - Limitation: Backup keeps all new chunks as temp files until a single Commit at the end (about 183k temp files, 1.1 GiB, on the full tree). Needs bounded batches, with stale *.tmpdedup cleanup in GC.
 - Restore of the full snapshot 2: all regular files byte-identical (check: 0 differing lines).
+
+
+## Phase 2.1: replication over a Node interface
+- Chunks are immutable and named by their SHA-256, so replicas are self-verifying and chunk data needs no consensus. Raft is only for mutable metadata (phase 2.4).
+- Placement: rendezvous hashing, R=3 replicas out of 5 nodes, write quorum W=2. Tested: deterministic, no duplicates, even spread (within 15% of expected), and removing a node moves only that node's chunks.
+- Put checks every replica with Has and writes only to the missing ones, so repeat backups write nothing and also repair under-replicated chunks.
+- Tested with failure injection: any 2 of 5 nodes down, reads still succeed; 1 node down, backup still succeeds with 2 copies of some chunks and a later backup restores 3; 2 nodes down, chunks that cannot reach W are rejected, not silently under-stored; corrupt replicas are skipped and a fully corrupt chunk returns ErrCorrupt.
+- Batches flush at 64 MiB, so cluster backups buffer bounded memory.
+- Known limits: node set is fixed; Has is one call per replica per chunk (needs batching over the network); no repair command yet; a chunk with only W copies survives one node loss, not two.

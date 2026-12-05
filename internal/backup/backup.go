@@ -28,7 +28,7 @@ const (
 // Repo is a backup repository: a chunk store plus a directory of snapshots.
 type Repo struct {
 	root    string // absolute path of the repository
-	chunks  *store.Store
+	chunks  store.ChunkStore
 	snapDir string
 
 	// Progress, if set, is called about once a second during Backup, and once
@@ -48,12 +48,24 @@ type Stats struct {
 }
 
 // OpenRepo opens (creating if needed) a repository in dir.
+// OpenRepo opens (creating if needed) a repository whose chunks are stored
+// in a local directory inside dir.
 func OpenRepo(dir string) (*Repo, error) {
 	root, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, err
 	}
-	cs, err := store.Open(filepath.Join(root, "chunks"))
+	local, err := store.Open(filepath.Join(root, "chunks"))
+	if err != nil {
+		return nil, err
+	}
+	return OpenRepoWithChunks(root, store.LocalChunks{S: local})
+}
+
+// OpenRepoWithChunks opens a repository whose snapshots live in dir but whose
+// chunks live in cs, for example a cluster of nodes.
+func OpenRepoWithChunks(dir string, cs store.ChunkStore) (*Repo, error) {
+	root, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, err
 	}
@@ -148,7 +160,7 @@ func (r *Repo) Backup(srcDir string) (string, Stats, error) {
 	return id, st, nil
 }
 
-func (r *Repo) backupFile(b *store.Batch, path, rel string, st *Stats) (manifest.File, error) {
+func (r *Repo) backupFile(b store.BatchWriter, path, rel string, st *Stats) (manifest.File, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return manifest.File{}, err
