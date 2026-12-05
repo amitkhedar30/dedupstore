@@ -82,3 +82,13 @@
 - Tested with failure injection: any 2 of 5 nodes down, reads still succeed; 1 node down, backup still succeeds with 2 copies of some chunks and a later backup restores 3; 2 nodes down, chunks that cannot reach W are rejected, not silently under-stored; corrupt replicas are skipped and a fully corrupt chunk returns ErrCorrupt.
 - Batches flush at 64 MiB, so cluster backups buffer bounded memory.
 - Known limits: node set is fixed; Has is one call per replica per chunk (needs batching over the network); no repair command yet; a chunk with only W copies survives one node loss, not two.
+
+
+## Phase 2.2: gRPC chunk nodes
+- Each chunk node is a process (`dedup node`) serving a local store over gRPC (Has, PutBatch, Get). The cluster code talks to it through RemoteNode, which implements the same Node interface as the in-process node, so replication logic did not change.
+- Safety: nodes verify hashes on write, clients re-verify on every Get, gRPC NotFound/DataLoss map back to store.ErrNotFound/ErrCorrupt so replica fallback works, PutBatch returns only after the node's group commit, and client batches are split at 8 MiB per RPC (16 MiB message cap).
+- The proto's Has takes a list of hashes, but the client sends one hash per call for now.
+- Subset backup (128 MB, 18,966 new chunks, 5 nodes on localhost, R=3, W=2): [time] s, against 2.9 s for the local repository with 64 fsync workers. Nodes hold [size] together on disk, about [x]x the stored bytes.
+- Restore over the cluster is byte-identical to the source.
+- Failure demo with real processes: two nodes killed (kill -9), restore succeeded; backup with two nodes down was refused by the write quorum; with one node down a backup succeeded with some chunks at 2 copies, and re-running it after the node came back rewrote [n] chunks to restore 3 copies.
+- Known limits: no TLS or auth (nodes should bind to 127.0.0.1), one Has RPC per chunk per replica, no repair without the source data, fixed node set, one process-level crash tested but not power loss.

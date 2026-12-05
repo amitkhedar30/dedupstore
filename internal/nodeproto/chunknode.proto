@@ -1,0 +1,27 @@
+syntax = "proto3";
+
+package chunknode;
+
+option go_package = "github.com/amitkhedar30/dedupstore/internal/nodeproto";
+
+service ChunkNode {
+  // Has reports, for each hash, whether this node stores that chunk.
+  rpc Has(HasRequest) returns (HasResponse);
+  // PutBatch stores chunks durably: on success every chunk is on disk.
+  rpc PutBatch(PutBatchRequest) returns (PutBatchResponse);
+  // Get returns a chunk after verifying its hash.
+  rpc Get(GetRequest) returns (GetResponse);
+}
+
+message HasRequest { repeated bytes hashes = 1; }
+message HasResponse { repeated bool present = 1; }
+
+message Chunk {
+  bytes hash = 1;
+  bytes data = 2;
+}
+message PutBatchRequest { repeated Chunk chunks = 1; }
+message PutBatchResponse { uint32 written = 1; }
+
+message GetRequest { bytes hash = 1; }
+message GetResponse { bytes data = 1; }
