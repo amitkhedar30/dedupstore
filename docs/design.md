@@ -100,3 +100,20 @@
 - Result: [3 runs] s, median [y] s ([x/y]x faster). Output unchanged: 18,966 new chunks, [size] across the nodes, restore byte-identical.
 - Verified by test: 500 chunks cost exactly one HasBatch call per node and zero single Has calls.
 - Failure demos with real processes: two nodes killed (kill -9), restore succeeded; backup with two nodes down was refused ([error text]); with one node down a backup succeeded, and re-running it after the node returned rewrote [n] chunks to restore 3 copies.
+
+## Experiment: batched existence checks (cluster path)
+- Subset: 128 MB, 18,966 new chunks, 5 nodes on localhost, R=3, W=2.
+- Before (one Has RPC per chunk per replica, about 57,000 calls): 20.5 s (single run; no three-run baseline was recorded).
+- Change: queued chunks are resolved in rounds of up to 1,024; each round sends one HasBatch call per node, in parallel. The interface changed from Put (answers immediately) to Add plus Written(), so quorum failures now surface when a round resolves or at Commit.
+- After: 5.6 s, 4.4 s, 4.6 s, median 4.6 s (about 4.5x faster; local repository for reference: 2.9 s). Batching and parallel per-node queries were changed together, so their effects are not separated.
+- Output unchanged: 18,966 new chunks, 127.5 MiB stored, 383M across the nodes (3x), restore byte-identical.
+- Verified by test: 500 chunks cost exactly one HasBatch call per node and no single Has calls.
+- Not yet measured: where the remaining 4.6 s goes (read, chunk, hash, gRPC, remote fsync).
+
+## Failure demos with real processes (5 nodes, R=3, W=2, kill -9)
+- Nodes 0 and 3 killed: restore of the subset snapshot succeeded, byte-identical.
+- Nodes 0 and 3 killed: a backup was refused ("only 1 of 3 replicas reachable ..., need 2"). Known quirk: the error names the file being read when the round resolved, which may not be the file holding the failing chunk.
+- Node 2 killed: backup of subset2 (subset plus a 5 MB random file) succeeded with 551 new chunks (4.8 MiB). Chunk files per node afterwards: 11,657 / 11,803 / 11,308 / 11,681 / 11,773.
+- Node 2 restarted, same backup re-run: 329 chunks written (2.8 MiB), all to node 2. Counts afterwards: 11,657 / 11,803 / 11,637 / 11,681 / 11,773.
+- Cross-checks: node 2 gained exactly 329 files; total copies 58,551 = 3 x 19,517 unique chunks; 329 of 551 new chunks (59.7%) had node 2 as a replica, against 60% expected.
+- Limits: repair only happens by re-running a backup with the original data present; the stats cannot tell repair writes from new data (the second run's 47:1 "dedup ratio" is meaningless); only two node pairs were tested directly ((0,3) here, (1,4) in unit tests), the rest rely on the R=3 argument.
