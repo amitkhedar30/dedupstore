@@ -11,6 +11,9 @@ service ChunkNode {
   rpc PutBatch(PutBatchRequest) returns (PutBatchResponse);
   // Get returns a chunk after verifying its hash.
   rpc Get(GetRequest) returns (GetResponse);
+  // Verify re-reads and re-hashes stored chunks on the node. With
+  // quarantine set, corrupt chunk files are moved aside.
+  rpc Verify(VerifyRequest) returns (VerifyResponse);
 }
 
 message HasRequest { repeated bytes hashes = 1; }
@@ -25,3 +28,15 @@ message PutBatchResponse { uint32 written = 1; }
 
 message GetRequest { bytes hash = 1; }
 message GetResponse { bytes data = 1; }
+
+enum ChunkStatus {
+  CHUNK_STATUS_OK = 0;
+  CHUNK_STATUS_MISSING = 1;
+  CHUNK_STATUS_CORRUPT = 2;
+}
+
+message VerifyRequest {
+  repeated bytes hashes = 1;
+  bool quarantine = 2;
+}
+message VerifyResponse { repeated ChunkStatus statuses = 1; }

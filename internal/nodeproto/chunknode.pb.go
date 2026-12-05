@@ -21,6 +21,55 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+type ChunkStatus int32
+
+const (
+	ChunkStatus_CHUNK_STATUS_OK      ChunkStatus = 0
+	ChunkStatus_CHUNK_STATUS_MISSING ChunkStatus = 1
+	ChunkStatus_CHUNK_STATUS_CORRUPT ChunkStatus = 2
+)
+
+// Enum value maps for ChunkStatus.
+var (
+	ChunkStatus_name = map[int32]string{
+		0: "CHUNK_STATUS_OK",
+		1: "CHUNK_STATUS_MISSING",
+		2: "CHUNK_STATUS_CORRUPT",
+	}
+	ChunkStatus_value = map[string]int32{
+		"CHUNK_STATUS_OK":      0,
+		"CHUNK_STATUS_MISSING": 1,
+		"CHUNK_STATUS_CORRUPT": 2,
+	}
+)
+
+func (x ChunkStatus) Enum() *ChunkStatus {
+	p := new(ChunkStatus)
+	*p = x
+	return p
+}
+
+func (x ChunkStatus) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (ChunkStatus) Descriptor() protoreflect.EnumDescriptor {
+	return file_internal_nodeproto_chunknode_proto_enumTypes[0].Descriptor()
+}
+
+func (ChunkStatus) Type() protoreflect.EnumType {
+	return &file_internal_nodeproto_chunknode_proto_enumTypes[0]
+}
+
+func (x ChunkStatus) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use ChunkStatus.Descriptor instead.
+func (ChunkStatus) EnumDescriptor() ([]byte, []int) {
+	return file_internal_nodeproto_chunknode_proto_rawDescGZIP(), []int{0}
+}
+
 type HasRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Hashes        [][]byte               `protobuf:"bytes,1,rep,name=hashes,proto3" json:"hashes,omitempty"`
@@ -337,6 +386,102 @@ func (x *GetResponse) GetData() []byte {
 	return nil
 }
 
+type VerifyRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Hashes        [][]byte               `protobuf:"bytes,1,rep,name=hashes,proto3" json:"hashes,omitempty"`
+	Quarantine    bool                   `protobuf:"varint,2,opt,name=quarantine,proto3" json:"quarantine,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *VerifyRequest) Reset() {
+	*x = VerifyRequest{}
+	mi := &file_internal_nodeproto_chunknode_proto_msgTypes[7]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *VerifyRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*VerifyRequest) ProtoMessage() {}
+
+func (x *VerifyRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_nodeproto_chunknode_proto_msgTypes[7]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use VerifyRequest.ProtoReflect.Descriptor instead.
+func (*VerifyRequest) Descriptor() ([]byte, []int) {
+	return file_internal_nodeproto_chunknode_proto_rawDescGZIP(), []int{7}
+}
+
+func (x *VerifyRequest) GetHashes() [][]byte {
+	if x != nil {
+		return x.Hashes
+	}
+	return nil
+}
+
+func (x *VerifyRequest) GetQuarantine() bool {
+	if x != nil {
+		return x.Quarantine
+	}
+	return false
+}
+
+type VerifyResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Statuses      []ChunkStatus          `protobuf:"varint,1,rep,packed,name=statuses,proto3,enum=chunknode.ChunkStatus" json:"statuses,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *VerifyResponse) Reset() {
+	*x = VerifyResponse{}
+	mi := &file_internal_nodeproto_chunknode_proto_msgTypes[8]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *VerifyResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*VerifyResponse) ProtoMessage() {}
+
+func (x *VerifyResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_nodeproto_chunknode_proto_msgTypes[8]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use VerifyResponse.ProtoReflect.Descriptor instead.
+func (*VerifyResponse) Descriptor() ([]byte, []int) {
+	return file_internal_nodeproto_chunknode_proto_rawDescGZIP(), []int{8}
+}
+
+func (x *VerifyResponse) GetStatuses() []ChunkStatus {
+	if x != nil {
+		return x.Statuses
+	}
+	return nil
+}
+
 var File_internal_nodeproto_chunknode_proto protoreflect.FileDescriptor
 
 const file_internal_nodeproto_chunknode_proto_rawDesc = "" +
@@ -358,11 +503,23 @@ const file_internal_nodeproto_chunknode_proto_rawDesc = "" +
 	"GetRequest\x12\x12\n" +
 	"\x04hash\x18\x01 \x01(\fR\x04hash\"!\n" +
 	"\vGetResponse\x12\x12\n" +
-	"\x04data\x18\x01 \x01(\fR\x04data2\xbc\x01\n" +
+	"\x04data\x18\x01 \x01(\fR\x04data\"G\n" +
+	"\rVerifyRequest\x12\x16\n" +
+	"\x06hashes\x18\x01 \x03(\fR\x06hashes\x12\x1e\n" +
+	"\n" +
+	"quarantine\x18\x02 \x01(\bR\n" +
+	"quarantine\"D\n" +
+	"\x0eVerifyResponse\x122\n" +
+	"\bstatuses\x18\x01 \x03(\x0e2\x16.chunknode.ChunkStatusR\bstatuses*V\n" +
+	"\vChunkStatus\x12\x13\n" +
+	"\x0fCHUNK_STATUS_OK\x10\x00\x12\x18\n" +
+	"\x14CHUNK_STATUS_MISSING\x10\x01\x12\x18\n" +
+	"\x14CHUNK_STATUS_CORRUPT\x10\x022\xfb\x01\n" +
 	"\tChunkNode\x124\n" +
 	"\x03Has\x12\x15.chunknode.HasRequest\x1a\x16.chunknode.HasResponse\x12C\n" +
 	"\bPutBatch\x12\x1a.chunknode.PutBatchRequest\x1a\x1b.chunknode.PutBatchResponse\x124\n" +
-	"\x03Get\x12\x15.chunknode.GetRequest\x1a\x16.chunknode.GetResponseB7Z5github.com/amitkhedar30/dedupstore/internal/nodeprotob\x06proto3"
+	"\x03Get\x12\x15.chunknode.GetRequest\x1a\x16.chunknode.GetResponse\x12=\n" +
+	"\x06Verify\x12\x18.chunknode.VerifyRequest\x1a\x19.chunknode.VerifyResponseB7Z5github.com/amitkhedar30/dedupstore/internal/nodeprotob\x06proto3"
 
 var (
 	file_internal_nodeproto_chunknode_proto_rawDescOnce sync.Once
@@ -376,29 +533,36 @@ func file_internal_nodeproto_chunknode_proto_rawDescGZIP() []byte {
 	return file_internal_nodeproto_chunknode_proto_rawDescData
 }
 
-var file_internal_nodeproto_chunknode_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
+var file_internal_nodeproto_chunknode_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
+var file_internal_nodeproto_chunknode_proto_msgTypes = make([]protoimpl.MessageInfo, 9)
 var file_internal_nodeproto_chunknode_proto_goTypes = []any{
-	(*HasRequest)(nil),       // 0: chunknode.HasRequest
-	(*HasResponse)(nil),      // 1: chunknode.HasResponse
-	(*Chunk)(nil),            // 2: chunknode.Chunk
-	(*PutBatchRequest)(nil),  // 3: chunknode.PutBatchRequest
-	(*PutBatchResponse)(nil), // 4: chunknode.PutBatchResponse
-	(*GetRequest)(nil),       // 5: chunknode.GetRequest
-	(*GetResponse)(nil),      // 6: chunknode.GetResponse
+	(ChunkStatus)(0),         // 0: chunknode.ChunkStatus
+	(*HasRequest)(nil),       // 1: chunknode.HasRequest
+	(*HasResponse)(nil),      // 2: chunknode.HasResponse
+	(*Chunk)(nil),            // 3: chunknode.Chunk
+	(*PutBatchRequest)(nil),  // 4: chunknode.PutBatchRequest
+	(*PutBatchResponse)(nil), // 5: chunknode.PutBatchResponse
+	(*GetRequest)(nil),       // 6: chunknode.GetRequest
+	(*GetResponse)(nil),      // 7: chunknode.GetResponse
+	(*VerifyRequest)(nil),    // 8: chunknode.VerifyRequest
+	(*VerifyResponse)(nil),   // 9: chunknode.VerifyResponse
 }
 var file_internal_nodeproto_chunknode_proto_depIdxs = []int32{
-	2, // 0: chunknode.PutBatchRequest.chunks:type_name -> chunknode.Chunk
-	0, // 1: chunknode.ChunkNode.Has:input_type -> chunknode.HasRequest
-	3, // 2: chunknode.ChunkNode.PutBatch:input_type -> chunknode.PutBatchRequest
-	5, // 3: chunknode.ChunkNode.Get:input_type -> chunknode.GetRequest
-	1, // 4: chunknode.ChunkNode.Has:output_type -> chunknode.HasResponse
-	4, // 5: chunknode.ChunkNode.PutBatch:output_type -> chunknode.PutBatchResponse
-	6, // 6: chunknode.ChunkNode.Get:output_type -> chunknode.GetResponse
-	4, // [4:7] is the sub-list for method output_type
-	1, // [1:4] is the sub-list for method input_type
-	1, // [1:1] is the sub-list for extension type_name
-	1, // [1:1] is the sub-list for extension extendee
-	0, // [0:1] is the sub-list for field type_name
+	3, // 0: chunknode.PutBatchRequest.chunks:type_name -> chunknode.Chunk
+	0, // 1: chunknode.VerifyResponse.statuses:type_name -> chunknode.ChunkStatus
+	1, // 2: chunknode.ChunkNode.Has:input_type -> chunknode.HasRequest
+	4, // 3: chunknode.ChunkNode.PutBatch:input_type -> chunknode.PutBatchRequest
+	6, // 4: chunknode.ChunkNode.Get:input_type -> chunknode.GetRequest
+	8, // 5: chunknode.ChunkNode.Verify:input_type -> chunknode.VerifyRequest
+	2, // 6: chunknode.ChunkNode.Has:output_type -> chunknode.HasResponse
+	5, // 7: chunknode.ChunkNode.PutBatch:output_type -> chunknode.PutBatchResponse
+	7, // 8: chunknode.ChunkNode.Get:output_type -> chunknode.GetResponse
+	9, // 9: chunknode.ChunkNode.Verify:output_type -> chunknode.VerifyResponse
+	6, // [6:10] is the sub-list for method output_type
+	2, // [2:6] is the sub-list for method input_type
+	2, // [2:2] is the sub-list for extension type_name
+	2, // [2:2] is the sub-list for extension extendee
+	0, // [0:2] is the sub-list for field type_name
 }
 
 func init() { file_internal_nodeproto_chunknode_proto_init() }
@@ -411,13 +575,14 @@ func file_internal_nodeproto_chunknode_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_internal_nodeproto_chunknode_proto_rawDesc), len(file_internal_nodeproto_chunknode_proto_rawDesc)),
-			NumEnums:      0,
-			NumMessages:   7,
+			NumEnums:      1,
+			NumMessages:   9,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
 		GoTypes:           file_internal_nodeproto_chunknode_proto_goTypes,
 		DependencyIndexes: file_internal_nodeproto_chunknode_proto_depIdxs,
+		EnumInfos:         file_internal_nodeproto_chunknode_proto_enumTypes,
 		MessageInfos:      file_internal_nodeproto_chunknode_proto_msgTypes,
 	}.Build()
 	File_internal_nodeproto_chunknode_proto = out.File

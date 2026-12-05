@@ -98,3 +98,40 @@ func (sv *server) Get(ctx context.Context, req *pb.GetRequest) (*pb.GetResponse,
 	}
 	return &pb.GetResponse{Data: data}, nil
 }
+
+func toPBStatus(s store.Status) pb.ChunkStatus {
+	switch s {
+	case store.StatusOK:
+		return pb.ChunkStatus_CHUNK_STATUS_OK
+	case store.StatusMissing:
+		return pb.ChunkStatus_CHUNK_STATUS_MISSING
+	default:
+		return pb.ChunkStatus_CHUNK_STATUS_CORRUPT
+	}
+}
+
+// Verify re-reads and re-hashes each chunk on this node. No chunk data
+// crosses the network. With Quarantine set, corrupt files are moved aside.
+func (sv *server) Verify(ctx context.Context, req *pb.VerifyRequest) (*pb.VerifyResponse, error) {
+	resp := &pb.VerifyResponse{Statuses: make([]pb.ChunkStatus, len(req.Hashes))}
+	for i, hb := range req.Hashes {
+		if err := ctx.Err(); err != nil {
+			return nil, status.FromContextError(err).Err()
+		}
+		h, err := toHash(hb)
+		if err != nil {
+			return nil, err
+		}
+		st, err := sv.s.Verify(h)
+		if err != nil {
+			return nil, status.Error(codes.Internal, err.Error())
+		}
+		if st == store.StatusCorrupt && req.Quarantine {
+			if err := sv.s.Quarantine(h); err != nil {
+				return nil, status.Error(codes.Internal, err.Error())
+			}
+		}
+		resp.Statuses[i] = toPBStatus(st)
+	}
+	return resp, nil
+}

@@ -33,7 +33,11 @@ type Node interface {
 	// is on disk and survives a crash.
 	PutBatch(chunks []Chunk) error
 	// Get returns the chunk, verifying its hash.
+	// Get returns the chunk, verifying its hash.
 	Get(h store.Hash) ([]byte, error)
+	// Verify re-reads and re-hashes the chunks on the node. With quarantine
+	// set, corrupt chunk files are moved aside.
+	Verify(hashes []store.Hash, quarantine bool) ([]store.Status, error)
 }
 
 // LocalNode is a Node backed by a local chunk store.

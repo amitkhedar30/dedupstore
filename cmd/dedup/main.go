@@ -120,6 +120,8 @@ func run(args []string) error {
 		}
 		defer closeNodes()
 		return runRestore(repo, args[2], args[3])
+	case "cluster-scrub":
+		return runScrub(args[1:])
 	default:
 		return usageErr()
 	}

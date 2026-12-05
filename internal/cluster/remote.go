@@ -17,11 +17,11 @@ import (
 )
 
 const (
-	maxMsgBytes   = 16 << 20 // must match nodeserver.MaxMsgBytes
-	maxRPCPayload = 8 << 20  // chunk bytes sent per PutBatch call
-	hasTimeout    = 5 * time.Second
-	getTimeout    = 10 * time.Second
-	putTimeout    = 60 * time.Second
+	maxMsgBytes     = 16 << 20 // must match nodeserver.MaxMsgBytes
+	maxRPCPayload   = 8 << 20  // chunk bytes sent per PutBatch call
+	hasTimeout      = 5 * time.Second
+	getTimeout      = 10 * time.Second
+	putTimeout      = 60 * time.Second
 	maxHashesPerRPC = 16384 // hashes per Has call (about 512 KiB)
 )
 
@@ -167,4 +167,44 @@ func DialNodes(spec string) ([]Node, func(), error) {
 		nodes = append(nodes, r)
 	}
 	return nodes, closeAll, nil
+}
+
+const (
+	maxVerifyPerRPC = 4096 // hashes per Verify call
+	verifyTimeout   = 2 * time.Minute
+)
+
+// Verify asks the node to re-read and re-hash chunks locally.
+func (n *RemoteNode) Verify(hashes []store.Hash, quarantine bool) ([]store.Status, error) {
+	out := make([]store.Status, 0, len(hashes))
+	for start := 0; start < len(hashes); start += maxVerifyPerRPC {
+		end := min(start+maxVerifyPerRPC, len(hashes))
+		req := &pb.VerifyRequest{Quarantine: quarantine, Hashes: make([][]byte, 0, end-start)}
+		for i := start; i < end; i++ {
+			h := hashes[i]
+			req.Hashes = append(req.Hashes, h[:])
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), verifyTimeout)
+		resp, err := n.cl.Verify(ctx, req)
+		cancel()
+		if err != nil {
+			return nil, n.mapErr(err)
+		}
+		if len(resp.Statuses) != end-start {
+			return nil, fmt.Errorf("node %s: Verify returned %d answers for %d hashes", n.id, len(resp.Statuses), end-start)
+		}
+		for _, s := range resp.Statuses {
+			switch s {
+			case pb.ChunkStatus_CHUNK_STATUS_OK:
+				out = append(out, store.StatusOK)
+			case pb.ChunkStatus_CHUNK_STATUS_MISSING:
+				out = append(out, store.StatusMissing)
+			case pb.ChunkStatus_CHUNK_STATUS_CORRUPT:
+				out = append(out, store.StatusCorrupt)
+			default:
+				return nil, fmt.Errorf("node %s: unknown chunk status %v", n.id, s)
+			}
+		}
+	}
+	return out, nil
 }

@@ -22,6 +22,7 @@ const (
 	ChunkNode_Has_FullMethodName      = "/chunknode.ChunkNode/Has"
 	ChunkNode_PutBatch_FullMethodName = "/chunknode.ChunkNode/PutBatch"
 	ChunkNode_Get_FullMethodName      = "/chunknode.ChunkNode/Get"
+	ChunkNode_Verify_FullMethodName   = "/chunknode.ChunkNode/Verify"
 )
 
 // ChunkNodeClient is the client API for ChunkNode service.
@@ -34,6 +35,9 @@ type ChunkNodeClient interface {
 	PutBatch(ctx context.Context, in *PutBatchRequest, opts ...grpc.CallOption) (*PutBatchResponse, error)
 	// Get returns a chunk after verifying its hash.
 	Get(ctx context.Context, in *GetRequest, opts ...grpc.CallOption) (*GetResponse, error)
+	// Verify re-reads and re-hashes stored chunks on the node. With
+	// quarantine set, corrupt chunk files are moved aside.
+	Verify(ctx context.Context, in *VerifyRequest, opts ...grpc.CallOption) (*VerifyResponse, error)
 }
 
 type chunkNodeClient struct {
@@ -74,6 +78,16 @@ func (c *chunkNodeClient) Get(ctx context.Context, in *GetRequest, opts ...grpc.
 	return out, nil
 }
 
+func (c *chunkNodeClient) Verify(ctx context.Context, in *VerifyRequest, opts ...grpc.CallOption) (*VerifyResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(VerifyResponse)
+	err := c.cc.Invoke(ctx, ChunkNode_Verify_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ChunkNodeServer is the server API for ChunkNode service.
 // All implementations must embed UnimplementedChunkNodeServer
 // for forward compatibility.
@@ -84,6 +98,9 @@ type ChunkNodeServer interface {
 	PutBatch(context.Context, *PutBatchRequest) (*PutBatchResponse, error)
 	// Get returns a chunk after verifying its hash.
 	Get(context.Context, *GetRequest) (*GetResponse, error)
+	// Verify re-reads and re-hashes stored chunks on the node. With
+	// quarantine set, corrupt chunk files are moved aside.
+	Verify(context.Context, *VerifyRequest) (*VerifyResponse, error)
 	mustEmbedUnimplementedChunkNodeServer()
 }
 
@@ -102,6 +119,9 @@ func (UnimplementedChunkNodeServer) PutBatch(context.Context, *PutBatchRequest) 
 }
 func (UnimplementedChunkNodeServer) Get(context.Context, *GetRequest) (*GetResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Get not implemented")
+}
+func (UnimplementedChunkNodeServer) Verify(context.Context, *VerifyRequest) (*VerifyResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method Verify not implemented")
 }
 func (UnimplementedChunkNodeServer) mustEmbedUnimplementedChunkNodeServer() {}
 func (UnimplementedChunkNodeServer) testEmbeddedByValue()                   {}
@@ -178,6 +198,24 @@ func _ChunkNode_Get_Handler(srv interface{}, ctx context.Context, dec func(inter
 	return interceptor(ctx, in, info, handler)
 }
 
+func _ChunkNode_Verify_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(VerifyRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ChunkNodeServer).Verify(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ChunkNode_Verify_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ChunkNodeServer).Verify(ctx, req.(*VerifyRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // ChunkNode_ServiceDesc is the grpc.ServiceDesc for ChunkNode service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -196,6 +234,10 @@ var ChunkNode_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Get",
 			Handler:    _ChunkNode_Get_Handler,
+		},
+		{
+			MethodName: "Verify",
+			Handler:    _ChunkNode_Verify_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},
