@@ -134,6 +134,7 @@ func (r *Repo) Backup(srcDir string) (string, Stats, error) {
 		}
 		snap.Files = append(snap.Files, f)
 		if r.Progress != nil && time.Since(last) >= time.Second {
+			st.NewChunks, st.NewBytes = batch.Written()
 			r.Progress("backing up", st)
 			last = time.Now()
 		}
@@ -143,7 +144,8 @@ func (r *Repo) Backup(srcDir string) (string, Stats, error) {
 		return "", st, err
 	}
 
-	if r.Progress != nil {
+		if r.Progress != nil {
+		st.NewChunks, st.NewBytes = batch.Written()
 		r.Progress("syncing", st)
 	}
 	start := time.Now()
@@ -151,6 +153,7 @@ func (r *Repo) Backup(srcDir string) (string, Stats, error) {
 		return "", st, err
 	}
 	st.CommitTime = time.Since(start)
+	st.NewChunks, st.NewBytes = batch.Written() // final, exact counts
 
 	// Every chunk is durable by now, so it is safe to publish the snapshot.
 	id, err := r.saveSnapshot(snap)
@@ -181,17 +184,12 @@ func (r *Repo) backupFile(b store.BatchWriter, path, rel string, st *Stats) (man
 		if err != nil {
 			return manifest.File{}, fmt.Errorf("chunking %s: %w", rel, err)
 		}
-		created, err := b.Put(ch.Hash, ch.Data)
-		if err != nil {
+				if err := b.Add(ch.Hash, ch.Data); err != nil {
 			return manifest.File{}, fmt.Errorf("storing chunk of %s: %w", rel, err)
 		}
 		mf.Chunks = append(mf.Chunks, manifest.ChunkRef{Hash: manifest.Hash(ch.Hash), Size: ch.Size})
 		mf.Size += int64(ch.Size) // count bytes actually read, not Stat's size
 		st.Chunks++
-		if created {
-			st.NewChunks++
-			st.NewBytes += int64(ch.Size)
-		}
 	}
 	st.Files++
 	st.LogicalBytes += mf.Size

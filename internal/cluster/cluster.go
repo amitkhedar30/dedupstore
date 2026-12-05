@@ -22,11 +22,13 @@ type Chunk struct {
 	Data []byte
 }
 
-// Node is one chunk storage node. A local directory implements it today;
-// a gRPC client will implement it later.
+// Node is one chunk storage node. A local directory implements it, and so
+// does a gRPC client.
 type Node interface {
 	ID() string
 	Has(h store.Hash) (bool, error)
+	// HasBatch answers for every hash, in order, in one round trip.
+	HasBatch(hashes []store.Hash) ([]bool, error)
 	// PutBatch stores the chunks durably: when it returns nil, every chunk
 	// is on disk and survives a crash.
 	PutBatch(chunks []Chunk) error
@@ -48,6 +50,18 @@ func NewLocalNode(id string, s *store.Store) *LocalNode {
 func (n *LocalNode) ID() string                       { return n.id }
 func (n *LocalNode) Has(h store.Hash) (bool, error)   { return n.s.Has(h) }
 func (n *LocalNode) Get(h store.Hash) ([]byte, error) { return n.s.Get(h) }
+
+func (n *LocalNode) HasBatch(hashes []store.Hash) ([]bool, error) {
+	out := make([]bool, len(hashes))
+	for i, h := range hashes {
+		ok, err := n.s.Has(h)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = ok
+	}
+	return out, nil
+}
 
 // PutBatch writes all chunks with one group commit.
 func (n *LocalNode) PutBatch(chunks []Chunk) error {
@@ -128,21 +142,37 @@ func (c *Cluster) Get(h store.Hash) ([]byte, error) {
 	return nil, errors.Join(errs...)
 }
 
-// maxPendingBytes is how much chunk data a batch buffers before flushing.
-var maxPendingBytes = 64 << 20
+var (
+	// maxPendingBytes caps the chunk data a batch buffers before flushing.
+	maxPendingBytes = 64 << 20
+	// hasBatchSize is how many queued chunks trigger one round of existence
+	// checks (one HasBatch call per node).
+	hasBatchSize = 1024
+)
 
+// item is a queued chunk whose existence has not been checked yet.
+type item struct {
+	hash store.Hash
+	data []byte
+}
+
+// pendingChunk is a chunk that needs writing to at least one replica.
 type pendingChunk struct {
 	hash    store.Hash
 	data    []byte
 	have    int    // replicas that already hold the chunk
-	targets []Node // reachable replicas that still need it
+	targets []Node // reachable replicas that still need the chunk
 }
 
 type batch struct {
-	c         *Cluster
-	seen      map[store.Hash]struct{}
-	pending   []*pendingChunk
-	pendBytes int
+	c          *Cluster
+	seen       map[store.Hash]struct{}
+	unresolved []item // queued, existence not checked yet
+	unresBytes int
+	pending    []*pendingChunk // checked, waiting to be written
+	pendBytes  int
+	newChunks  int
+	newBytes   int64
 }
 
 // NewBatch starts a batch of chunk writes. It satisfies store.ChunkStore.
@@ -150,44 +180,116 @@ func (c *Cluster) NewBatch() store.BatchWriter {
 	return &batch{c: c, seen: make(map[store.Hash]struct{})}
 }
 
-// Put queues a chunk. It returns true if at least one replica was missing the
-// chunk (so data will be written) and false if all replicas already have it.
-// It fails if fewer than w replicas are reachable for this chunk.
-func (b *batch) Put(h store.Hash, data []byte) (bool, error) {
+func (b *batch) buffered() int { return b.unresBytes + b.pendBytes }
+
+// Add queues a chunk. Existence checks and writes happen in bulk when enough
+// is queued, and at Commit. An error means the batch cannot complete (for
+// example a chunk cannot reach its write quorum).
+func (b *batch) Add(h store.Hash, data []byte) error {
 	if sha256.Sum256(data) != h {
-		return false, store.ErrHashMismatch
+		return store.ErrHashMismatch
 	}
 	if _, ok := b.seen[h]; ok {
-		return false, nil
-	}
-	pc := &pendingChunk{hash: h, data: data}
-	for _, n := range place(b.c.nodes, h, b.c.r) {
-		ok, err := n.Has(h)
-		switch {
-		case err != nil:
-			// node unreachable: leave it out for this chunk
-		case ok:
-			pc.have++
-		default:
-			pc.targets = append(pc.targets, n)
-		}
-	}
-	if reachable := pc.have + len(pc.targets); reachable < b.c.w {
-		return false, fmt.Errorf("cluster: only %d of %d replicas reachable for chunk %x, need %d",
-			reachable, b.c.r, h[:8], b.c.w)
+		return nil
 	}
 	b.seen[h] = struct{}{}
-	if len(pc.targets) == 0 {
-		return false, nil
-	}
-	b.pending = append(b.pending, pc)
-	b.pendBytes += len(data)
-	if b.pendBytes >= maxPendingBytes {
-		if err := b.flush(); err != nil {
-			return false, err
+	b.unresolved = append(b.unresolved, item{hash: h, data: data})
+	b.unresBytes += len(data)
+
+	if len(b.unresolved) >= hasBatchSize || b.buffered() >= maxPendingBytes {
+		if err := b.resolve(); err != nil {
+			return err
 		}
 	}
-	return true, nil
+	if b.pendBytes >= maxPendingBytes {
+		return b.flush()
+	}
+	return nil
+}
+
+// resolve asks every node, in one call each and in parallel, which of the
+// queued chunks it already has, and moves chunks that need writing to pending.
+func (b *batch) resolve() error {
+	if len(b.unresolved) == 0 {
+		return nil
+	}
+	items := b.unresolved
+
+	asked := make(map[string][]int) // node ID -> indexes into items
+	nodeByID := make(map[string]Node)
+	for i, it := range items {
+		for _, n := range place(b.c.nodes, it.hash, b.c.r) {
+			asked[n.ID()] = append(asked[n.ID()], i)
+			nodeByID[n.ID()] = n
+		}
+	}
+	ids := make([]string, 0, len(asked))
+	for id := range asked {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+
+	type answer struct {
+		present []bool
+		err     error
+	}
+	answers := make([]answer, len(ids))
+	var wg sync.WaitGroup
+	for k, id := range ids {
+		wg.Add(1)
+		go func(k int, id string) {
+			defer wg.Done()
+			idx := asked[id]
+			hashes := make([]store.Hash, len(idx))
+			for j, i := range idx {
+				hashes[j] = items[i].hash
+			}
+			present, err := nodeByID[id].HasBatch(hashes)
+			if err == nil && len(present) != len(hashes) {
+				err = fmt.Errorf("node %s answered %d of %d hashes", id, len(present), len(hashes))
+			}
+			answers[k] = answer{present: present, err: err}
+		}(k, id)
+	}
+	wg.Wait()
+
+	reachable := make([]int, len(items))
+	have := make([]int, len(items))
+	targets := make([][]Node, len(items))
+	for k, id := range ids {
+		if answers[k].err != nil {
+			continue // node unreachable: leave it out for these chunks
+		}
+		for j, i := range asked[id] {
+			reachable[i]++
+			if answers[k].present[j] {
+				have[i]++
+			} else {
+				targets[i] = append(targets[i], nodeByID[id])
+			}
+		}
+	}
+
+	for i, it := range items {
+		if reachable[i] < b.c.w {
+			return fmt.Errorf("cluster: only %d of %d replicas reachable for chunk %x, need %d",
+				reachable[i], b.c.r, it.hash[:8], b.c.w)
+		}
+		if len(targets[i]) > 0 {
+			b.pending = append(b.pending, &pendingChunk{
+				hash:    it.hash,
+				data:    it.data,
+				have:    have[i],
+				targets: targets[i],
+			})
+			b.pendBytes += len(it.data)
+			b.newChunks++
+			b.newBytes += int64(len(it.data))
+		}
+	}
+	b.unresolved = nil
+	b.unresBytes = 0
+	return nil
 }
 
 // flush writes all pending chunks to their target nodes in parallel and checks
@@ -244,13 +346,21 @@ func (b *batch) flush() error {
 	return nil
 }
 
-// Commit flushes everything still buffered.
-func (b *batch) Commit() error { return b.flush() }
-
-// Abort drops buffered chunks that have not been flushed yet.
-func (b *batch) Abort() {
-	b.pending = nil
-	b.pendBytes = 0
+// Commit resolves and writes everything still queued.
+func (b *batch) Commit() error {
+	if err := b.resolve(); err != nil {
+		return err
+	}
+	return b.flush()
 }
+
+// Abort drops everything that has not been written yet.
+func (b *batch) Abort() {
+	b.unresolved, b.unresBytes = nil, 0
+	b.pending, b.pendBytes = nil, 0
+}
+
+// Written reports chunks that needed new data and the bytes involved.
+func (b *batch) Written() (int, int64) { return b.newChunks, b.newBytes }
 
 var _ store.ChunkStore = (*Cluster)(nil)

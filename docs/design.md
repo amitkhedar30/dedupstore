@@ -92,3 +92,11 @@
 - Restore over the cluster is byte-identical to the source.
 - Failure demo with real processes: two nodes killed (kill -9), restore succeeded; backup with two nodes down was refused by the write quorum; with one node down a backup succeeded with some chunks at 2 copies, and re-running it after the node came back rewrote [n] chunks to restore 3 copies.
 - Known limits: no TLS or auth (nodes should bind to 127.0.0.1), one Has RPC per chunk per replica, no repair without the source data, fixed node set, one process-level crash tested but not power loss.
+
+
+## Experiment: batched existence checks (cluster path)
+- Baseline (one Has RPC per chunk per replica, about 57,000 calls): [3 runs] s, median [x] s (one earlier run: 20.5 s). Subset: 128 MB, 18,966 new chunks, 5 nodes on localhost, R=3, W=2.
+- Change: queued chunks are resolved in rounds of up to 1,024; each round sends one HasBatch call per node, in parallel. The interface changed from Put (answers immediately) to Add plus Written(), so quorum failures now surface at resolve or Commit instead of at the chunk.
+- Result: [3 runs] s, median [y] s ([x/y]x faster). Output unchanged: 18,966 new chunks, [size] across the nodes, restore byte-identical.
+- Verified by test: 500 chunks cost exactly one HasBatch call per node and zero single Has calls.
+- Failure demos with real processes: two nodes killed (kill -9), restore succeeded; backup with two nodes down was refused ([error text]); with one node down a backup succeeded, and re-running it after the node returned rewrote [n] chunks to restore 3 copies.

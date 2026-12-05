@@ -9,6 +9,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -17,11 +18,14 @@ import (
 
 var errDown = errors.New("node is down")
 
-// flaky wraps a Node so tests can switch it off.
+// flaky wraps a Node so tests can switch it off and count calls.
 type flaky struct {
 	Node
-	mu   sync.Mutex
-	down bool
+	mu            sync.Mutex
+	down          bool
+	hasCalls      int
+	hasBatchCalls int
+	hashesAsked   int
 }
 
 func (f *flaky) setDown(d bool) {
@@ -36,11 +40,31 @@ func (f *flaky) isDown() bool {
 	return f.down
 }
 
+func (f *flaky) counts() (has, batches, hashes int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.hasCalls, f.hasBatchCalls, f.hashesAsked
+}
+
 func (f *flaky) Has(h store.Hash) (bool, error) {
+	f.mu.Lock()
+	f.hasCalls++
+	f.mu.Unlock()
 	if f.isDown() {
 		return false, errDown
 	}
 	return f.Node.Has(h)
+}
+
+func (f *flaky) HasBatch(hs []store.Hash) ([]bool, error) {
+	f.mu.Lock()
+	f.hasBatchCalls++
+	f.hashesAsked += len(hs)
+	f.mu.Unlock()
+	if f.isDown() {
+		return nil, errDown
+	}
+	return f.Node.HasBatch(hs)
 }
 
 func (f *flaky) PutBatch(c []Chunk) error {
@@ -103,23 +127,21 @@ func makeBlobs(seed int64, n, size int) [][]byte {
 	return out
 }
 
-// putAll puts every blob in one batch and reports how many chunks were
-// written, how many Puts failed, and whether Commit failed.
-func putAll(cl *Cluster, blobs [][]byte) (created, failed int, commitErr error) {
+// putAll adds every blob to one batch and commits. It returns how many chunks
+// needed new data, or the first error from Add or Commit.
+func putAll(cl *Cluster, blobs [][]byte) (int, error) {
 	b := cl.NewBatch()
 	defer b.Abort()
 	for _, d := range blobs {
-		ok, err := b.Put(sha256.Sum256(d), d)
-		if err != nil {
-			failed++
-			continue
-		}
-		if ok {
-			created++
+		if err := b.Add(sha256.Sum256(d), d); err != nil {
+			return 0, err
 		}
 	}
-	commitErr = b.Commit()
-	return created, failed, commitErr
+	if err := b.Commit(); err != nil {
+		return 0, err
+	}
+	created, _ := b.Written()
+	return created, nil
 }
 
 // copies counts how many node stores physically hold the chunk.
@@ -205,9 +227,9 @@ func TestNewValidates(t *testing.T) {
 func TestReplicationWritesRCopies(t *testing.T) {
 	tc := newTestCluster(t, 5, 3, 2)
 	blobs := makeBlobs(1, 200, 4096)
-	created, failed, err := putAll(tc.cl, blobs)
-	if err != nil || failed != 0 || created != len(blobs) {
-		t.Fatalf("created=%d failed=%d err=%v", created, failed, err)
+	created, err := putAll(tc.cl, blobs)
+	if err != nil || created != len(blobs) {
+		t.Fatalf("created=%d err=%v", created, err)
 	}
 	for i, d := range blobs {
 		h := sha256.Sum256(d)
@@ -224,12 +246,34 @@ func TestReplicationWritesRCopies(t *testing.T) {
 func TestSecondPutWritesNothing(t *testing.T) {
 	tc := newTestCluster(t, 5, 3, 2)
 	blobs := makeBlobs(2, 100, 4096)
-	if _, _, err := putAll(tc.cl, blobs); err != nil {
+	if _, err := putAll(tc.cl, blobs); err != nil {
 		t.Fatal(err)
 	}
-	created, failed, err := putAll(tc.cl, blobs)
-	if err != nil || failed != 0 || created != 0 {
-		t.Fatalf("second put: created=%d failed=%d err=%v, want 0 0 nil", created, failed, err)
+	created, err := putAll(tc.cl, blobs)
+	if err != nil || created != 0 {
+		t.Fatalf("second put: created=%d err=%v, want 0 nil", created, err)
+	}
+}
+
+func TestAddDuplicateCountsOnce(t *testing.T) {
+	tc := newTestCluster(t, 5, 3, 2)
+	d := randBytes(11, 2048)
+	h := sha256.Sum256(d)
+	b := tc.cl.NewBatch()
+	defer b.Abort()
+	for i := 0; i < 3; i++ {
+		if err := b.Add(h, d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := b.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if c, n := b.Written(); c != 1 || n != 2048 {
+		t.Fatalf("Written = %d chunks, %d bytes, want 1 and 2048", c, n)
+	}
+	if c := copies(tc, h); c != 3 {
+		t.Fatalf("chunk has %d copies, want 3", c)
 	}
 }
 
@@ -237,7 +281,7 @@ func TestSecondPutWritesNothing(t *testing.T) {
 func TestGetSurvivesTwoNodeFailures(t *testing.T) {
 	tc := newTestCluster(t, 5, 3, 2)
 	blobs := makeBlobs(3, 200, 4096)
-	if _, _, err := putAll(tc.cl, blobs); err != nil {
+	if _, err := putAll(tc.cl, blobs); err != nil {
 		t.Fatal(err)
 	}
 	tc.flaky[1].setDown(true)
@@ -257,9 +301,9 @@ func TestWriteQuorumAndRepair(t *testing.T) {
 	tc.flaky[0].setDown(true)
 	blobs := makeBlobs(4, 200, 4096)
 
-	created, failed, err := putAll(tc.cl, blobs)
-	if err != nil || failed != 0 || created != len(blobs) {
-		t.Fatalf("backup with one node down: created=%d failed=%d err=%v", created, failed, err)
+	created, err := putAll(tc.cl, blobs)
+	if err != nil || created != len(blobs) {
+		t.Fatalf("backup with one node down: created=%d err=%v", created, err)
 	}
 	under := 0
 	for i, d := range blobs {
@@ -276,9 +320,9 @@ func TestWriteQuorumAndRepair(t *testing.T) {
 	}
 
 	tc.flaky[0].setDown(false)
-	created, failed, err = putAll(tc.cl, blobs)
-	if err != nil || failed != 0 {
-		t.Fatalf("repair backup: failed=%d err=%v", failed, err)
+	created, err = putAll(tc.cl, blobs)
+	if err != nil {
+		t.Fatalf("repair backup: %v", err)
 	}
 	if created != under {
 		t.Fatalf("repair rewrote %d chunks, want %d", created, under)
@@ -291,22 +335,19 @@ func TestWriteQuorumAndRepair(t *testing.T) {
 }
 
 // With two nodes down, chunks whose replicas include both cannot reach the
-// write quorum and must be rejected instead of silently under-stored.
+// write quorum: the batch must fail instead of silently under-storing.
 func TestQuorumFailureIsReported(t *testing.T) {
 	tc := newTestCluster(t, 5, 3, 2)
 	tc.flaky[0].setDown(true)
 	tc.flaky[1].setDown(true)
 	blobs := makeBlobs(5, 200, 4096)
 
-	created, failed, err := putAll(tc.cl, blobs)
-	if err != nil {
-		t.Fatalf("Commit: %v", err)
+	_, err := putAll(tc.cl, blobs)
+	if err == nil {
+		t.Fatal("expected the batch to fail the write quorum")
 	}
-	if failed == 0 {
-		t.Fatal("expected some Puts to fail the write quorum")
-	}
-	if created+failed != len(blobs) {
-		t.Fatalf("created=%d failed=%d, want them to add up to %d", created, failed, len(blobs))
+	if !strings.Contains(err.Error(), "replicas reachable") {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }
 
@@ -314,7 +355,7 @@ func TestCorruptReplicaFallsBack(t *testing.T) {
 	tc := newTestCluster(t, 5, 3, 2)
 	data := randBytes(9, 4096)
 	h := sha256.Sum256(data)
-	if _, _, err := putAll(tc.cl, [][]byte{data}); err != nil {
+	if _, err := putAll(tc.cl, [][]byte{data}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -345,7 +386,7 @@ func TestCorruptReplicaFallsBack(t *testing.T) {
 	}
 }
 
-// Buffered data stays bounded: batches flush themselves.
+// Buffered data stays bounded: batches resolve and flush themselves.
 func TestAutoFlushBoundsPending(t *testing.T) {
 	old := maxPendingBytes
 	maxPendingBytes = 64 << 10
@@ -357,11 +398,11 @@ func TestAutoFlushBoundsPending(t *testing.T) {
 	defer b.Abort()
 	bb := b.(*batch)
 	for _, d := range blobs {
-		if _, err := b.Put(sha256.Sum256(d), d); err != nil {
+		if err := b.Add(sha256.Sum256(d), d); err != nil {
 			t.Fatal(err)
 		}
-		if bb.pendBytes >= maxPendingBytes {
-			t.Fatalf("pending bytes %d reached the limit %d without a flush", bb.pendBytes, maxPendingBytes)
+		if bb.buffered() >= maxPendingBytes {
+			t.Fatalf("buffered bytes %d reached the limit %d without a flush", bb.buffered(), maxPendingBytes)
 		}
 	}
 	// Before Commit, the earliest chunk is already durable on all replicas.
@@ -375,5 +416,54 @@ func TestAutoFlushBoundsPending(t *testing.T) {
 		if c := copies(tc, sha256.Sum256(d)); c != 3 {
 			t.Fatalf("chunk %d has %d copies after Commit, want 3", i, c)
 		}
+	}
+}
+
+// 500 chunks fit in one existence-check round: one HasBatch call per node and
+// no single-hash Has calls at all.
+func TestExistenceChecksAreBatched(t *testing.T) {
+	tc := newTestCluster(t, 5, 3, 2)
+	blobs := makeBlobs(7, 500, 1024)
+	if _, err := putAll(tc.cl, blobs); err != nil {
+		t.Fatal(err)
+	}
+	totalHashes := 0
+	for i, f := range tc.flaky {
+		has, batches, hashes := f.counts()
+		if has != 0 {
+			t.Errorf("node%d: %d single Has calls, want 0", i, has)
+		}
+		if batches != 1 {
+			t.Errorf("node%d: %d HasBatch calls, want 1", i, batches)
+		}
+		totalHashes += hashes
+	}
+	if totalHashes != 500*3 {
+		t.Errorf("nodes were asked about %d hashes in total, want %d", totalHashes, 500*3)
+	}
+}
+
+// With a small batch size the checks happen in several rounds, still one call
+// per node per round.
+func TestExistenceChecksRespectBatchSize(t *testing.T) {
+	old := hasBatchSize
+	hasBatchSize = 100
+	defer func() { hasBatchSize = old }()
+
+	tc := newTestCluster(t, 5, 3, 2)
+	blobs := makeBlobs(8, 500, 1024)
+	if _, err := putAll(tc.cl, blobs); err != nil {
+		t.Fatal(err)
+	}
+	totalHashes := 0
+	for i, f := range tc.flaky {
+		_, batches, hashes := f.counts()
+		if batches < 2 || batches > 5 {
+			t.Errorf("node%d: %d HasBatch calls, want between 2 and 5", i, batches)
+		}
+		totalHashes += hashes
+	}
+	if totalHashes != 500*3 {
+		t.Errorf("nodes were asked about %d hashes in total, want %d", totalHashes, 500*3)
 	}
 }

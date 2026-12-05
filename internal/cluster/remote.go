@@ -22,6 +22,7 @@ const (
 	hasTimeout    = 5 * time.Second
 	getTimeout    = 10 * time.Second
 	putTimeout    = 60 * time.Second
+	maxHashesPerRPC = 16384 // hashes per Has call (about 512 KiB)
 )
 
 // RemoteNode is a Node served by a "dedup node" process over gRPC.
@@ -62,17 +63,36 @@ func (n *RemoteNode) mapErr(err error) error {
 	}
 }
 
+// HasBatch asks the node about many hashes, one round trip per 16,384.
+func (n *RemoteNode) HasBatch(hashes []store.Hash) ([]bool, error) {
+	out := make([]bool, 0, len(hashes))
+	for start := 0; start < len(hashes); start += maxHashesPerRPC {
+		end := min(start+maxHashesPerRPC, len(hashes))
+		req := &pb.HasRequest{Hashes: make([][]byte, 0, end-start)}
+		for i := start; i < end; i++ {
+			h := hashes[i]
+			req.Hashes = append(req.Hashes, h[:])
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), hasTimeout)
+		resp, err := n.cl.Has(ctx, req)
+		cancel()
+		if err != nil {
+			return nil, n.mapErr(err)
+		}
+		if len(resp.Present) != end-start {
+			return nil, fmt.Errorf("node %s: Has returned %d answers for %d hashes", n.id, len(resp.Present), end-start)
+		}
+		out = append(out, resp.Present...)
+	}
+	return out, nil
+}
+
 func (n *RemoteNode) Has(h store.Hash) (bool, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), hasTimeout)
-	defer cancel()
-	resp, err := n.cl.Has(ctx, &pb.HasRequest{Hashes: [][]byte{h[:]}})
+	got, err := n.HasBatch([]store.Hash{h})
 	if err != nil {
-		return false, n.mapErr(err)
+		return false, err
 	}
-	if len(resp.Present) != 1 {
-		return false, fmt.Errorf("node %s: Has returned %d answers for 1 hash", n.id, len(resp.Present))
-	}
-	return resp.Present[0], nil
+	return got[0], nil
 }
 
 // PutBatch sends the chunks in several calls of at most maxRPCPayload bytes.
