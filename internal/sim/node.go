@@ -41,15 +41,22 @@ type simChunk struct {
 // the same script against a real node and this one.
 //
 // Every call is a yield point: the scheduler decides when it takes effect.
+
+// DeletedCopy describes a chunk copy that DeleteOld removed.
+type DeletedCopy struct {
+	Hash store.Hash
+	Age  time.Duration // how old the copy was when it was deleted, by the node's clock
+}
+
 type SimNode struct {
 	id    string
 	clock *Clock
 	skew  time.Duration // offset of this node's clock from the virtual clock
 
 	yield    func(desc string)
-	onLoss   func()                                 // a good copy may have been lost
-	onFault  func()                                 // a fault hit the current call
-	onDelete func(n *SimNode, deleted []store.Hash) // DeleteOld removed these copies
+	onLoss   func()                                  // a good copy may have been lost
+	onFault  func()                                  // a fault hit the current call
+	onDelete func(n *SimNode, deleted []DeletedCopy) // DeleteOld removed these copies
 	decide   func(n *SimNode, op string) Fault
 	rng      *rand.Rand
 	mut      Mutant
@@ -294,12 +301,12 @@ func (n *SimNode) DeleteOld(hashes []store.Hash, minAge time.Duration) ([]store.
 		n.y("DeleteOld", "(between the age check and the delete)")
 	}
 	var freed int64
-	var deleted []store.Hash
+	var deleted []DeletedCopy
 	for _, h := range victims {
 		if c, ok := n.chunks[h]; ok {
 			freed += int64(len(c.data))
+			deleted = append(deleted, DeletedCopy{Hash: h, Age: n.now().Sub(c.mtime)})
 			delete(n.chunks, h)
-			deleted = append(deleted, h)
 		}
 	}
 	if len(deleted) > 0 {

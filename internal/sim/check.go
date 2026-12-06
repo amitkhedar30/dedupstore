@@ -120,9 +120,16 @@ func (w *World) finalChecks() error {
 	if rep.Problems() {
 		return w.violation("S5", "scrub with repair left problems: %+v", rep)
 	}
+	if err := w.markReferenced(); err != nil {
+		return w.violation("harness", "reading the snapshots before the final collection: %s", w.errStr(err))
+	}
 	grep, err := w.cl.GC(w.repo.ChunkHashes, cluster.GCOptions{
 		Grace: w.cfg.Grace, Delete: true, Force: true, Now: w.clock.Now,
 	})
+	w.gcMark = nil
+	if w.failure != nil {
+		return w.failure
+	}
 	if err != nil {
 		return w.violation("GC", "final collection failed: %s", w.errStr(err))
 	}

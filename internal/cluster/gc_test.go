@@ -433,3 +433,57 @@ func TestGCEndToEndWithBackupsAndRestore(t *testing.T) {
 		t.Fatalf("gone.bin should not be in the restored snapshot (stat err: %v)", err)
 	}
 }
+
+// By design a backup guarantees W refreshed copies, not R. A replica the backup
+// could not reach keeps its stale copy, and a GC that began before the snapshot
+// was published may collect it. Two copies remain, and scrub restores the third.
+func TestStaleReplicaCopyMayBeCollected(t *testing.T) {
+	tc := newTestCluster(t, 5, 3, 2)
+	data := randBytes(130, 4096)
+	h := sha256.Sum256(data)
+	if _, err := putAll(tc.cl, [][]byte{data}); err != nil {
+		t.Fatal(err)
+	}
+	backdateAll(t, tc, 2*time.Hour)
+
+	victimID := place(tc.cl.nodes, h, 3)[0].ID()
+	vi := -1
+	for i, f := range tc.flaky {
+		if f.ID() == victimID {
+			vi = i
+		}
+	}
+	if vi < 0 {
+		t.Fatal("victim node not found")
+	}
+
+	loadLive := func() ([]store.Hash, error) {
+		tc.flaky[vi].setDown(true) // the backup cannot reach this replica
+		created, err := putAll(tc.cl, [][]byte{data})
+		tc.flaky[vi].setDown(false)
+		if err != nil {
+			return nil, err
+		}
+		if created != 0 {
+			return nil, fmt.Errorf("the backup rewrote a chunk that was already stored")
+		}
+		return nil, nil // the snapshot is published after GC's mark, so GC does not see it
+	}
+	rep, err := tc.cl.GC(loadLive, GCOptions{Grace: time.Hour, Delete: true, Force: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Deleted != 1 || rep.TooYoung != 2 {
+		t.Fatalf("report: %+v, want 1 stale copy deleted and 2 refreshed copies kept", rep)
+	}
+	if ok, _ := tc.stores[vi].Has(h); ok {
+		t.Fatal("the stale copy on the unreachable replica should have been collected")
+	}
+	if c := copies(tc, h); c != 2 {
+		t.Fatalf("chunk has %d copies, want exactly the 2 refreshed ones", c)
+	}
+	got, err := tc.cl.Get(h)
+	if err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("the chunk is no longer readable: %v", err)
+	}
+}

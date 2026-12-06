@@ -382,3 +382,35 @@ func runNodeContract(t *testing.T, n cluster.Node, age func(store.Hash, time.Dur
 		t.Fatalf("a chunk re-stored by PutBatch should still be old: %v %v", st, err)
 	}
 }
+
+// The deletion checks must fire on a young copy (I2) and on a chunk that was
+// referenced at GC's mark (I1), and stay quiet on an old, unreferenced copy.
+func TestDeletionChecksFireAndStayQuiet(t *testing.T) {
+	w, err := newWorld(1, DefaultConfig(), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer w.close()
+	n := w.nodes[0]
+	var h store.Hash
+	h[0] = 7
+	old := 10 * w.cfg.Grace
+
+	w.checkDeleted(n, []DeletedCopy{{Hash: h, Age: old}})
+	if w.failure != nil {
+		t.Fatalf("an old, unreferenced copy was flagged: %v", w.failure)
+	}
+
+	w.checkDeleted(n, []DeletedCopy{{Hash: h, Age: w.cfg.Grace / 2}})
+	var v *Violation
+	if !errors.As(w.failure, &v) || v.Inv != "I2" {
+		t.Fatalf("a young copy should violate I2, got %v", w.failure)
+	}
+
+	w.failure = nil
+	w.gcMark = map[store.Hash]string{h: "snap-1"}
+	w.checkDeleted(n, []DeletedCopy{{Hash: h, Age: old}})
+	if !errors.As(w.failure, &v) || v.Inv != "I1" {
+		t.Fatalf("a chunk referenced at the mark should violate I1, got %v", w.failure)
+	}
+}

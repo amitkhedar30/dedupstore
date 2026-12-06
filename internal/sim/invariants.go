@@ -54,22 +54,46 @@ func (w *World) referenced() (map[store.Hash]string, error) {
 // checkDeleted is invariant I1, checked at the level of single copies: GC must
 // never delete a copy of a chunk that a published snapshot references, even if
 // other copies survive. It is called by a node after DeleteOld removed chunks.
-func (w *World) checkDeleted(n *SimNode, deleted []store.Hash) {
-	if w.failure != nil || len(deleted) == 0 {
+// checkDeleted is called by a node after DeleteOld removed copies.
+//
+// I1: GC never deletes a copy of a chunk that a snapshot referenced when this GC
+// began. The harness recorded that set itself, without trusting GC.
+//
+// I2: a copy younger than the grace period is never deleted, by the deleting
+// node's own clock. This is the protection that touching gives to chunks used
+// by backups running while GC runs.
+//
+// A chunk used only by a snapshot published after GC's mark may lose its copy on
+// a replica the backup could not reach: that is allowed by design, as long as
+// the refreshed copies survive, and S1 checks that something does.
+func (w *World) checkDeleted(n *SimNode, deleted []DeletedCopy) {
+	if w.failure != nil {
 		return
 	}
-	ref, err := w.referenced()
-	if err != nil {
-		w.failure = w.violation("harness", "listing referenced chunks: %s", w.errStr(err))
-		return
-	}
-	for _, h := range deleted {
-		if id, ok := ref[h]; ok {
-			w.failure = w.violation("I1", "%s deleted its copy of chunk %x, which snapshot %s (already published) references",
-				n.id, h[:8], id)
+	for _, d := range deleted {
+		if d.Age < w.cfg.Grace {
+			w.failure = w.violation("I2", "%s deleted its copy of chunk %x when it was only %dms old, under the %dms grace period",
+				n.id, d.Hash[:8], d.Age.Milliseconds(), w.cfg.Grace.Milliseconds())
+			return
+		}
+		if id, ok := w.gcMark[d.Hash]; ok {
+			w.failure = w.violation("I1", "%s deleted its copy of chunk %x, which snapshot %s referenced when this GC began",
+				n.id, d.Hash[:8], id)
 			return
 		}
 	}
+}
+
+// markReferenced records which chunks the published snapshots reference right
+// now. GC's first action is to read the snapshots, so calling this just before
+// GC starts captures exactly what that GC must keep.
+func (w *World) markReferenced() error {
+	m, err := w.referenced()
+	if err != nil {
+		return err
+	}
+	w.gcMark = m
+	return nil
 }
 
 // goodCopies counts the uncorrupted copies of a chunk on all disks.

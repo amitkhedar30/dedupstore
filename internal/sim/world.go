@@ -41,10 +41,11 @@ type Config struct {
 	ClientOps   int
 	OperatorOps int
 
-	Jumps  bool // the clock sometimes jumps by up to a few grace periods
-	Faults bool // crashes, lost calls, disk loss, corruption, unreadable snapshots
-	Pauses bool // an actor is sometimes starved for a while (scheduling only)
-	Stalls bool // processes are paused at the worst moments, with time passing
+	Jumps     bool   // the clock sometimes jumps by up to a few grace periods
+	Faults    bool   // crashes, lost calls, disk loss, corruption, unreadable snapshots
+	Pauses    bool   // an actor is sometimes starved for a while (scheduling only)
+	Stalls    bool   // processes are paused at the worst moments, with time passing
+	StallKind string // "", "backup" or "gc": limits Stalls to one kind
 
 	Mutant Mutant
 }
@@ -106,6 +107,14 @@ func ConfigByName(name string) (Config, error) {
 		return StallConfig(), nil
 	case "tight":
 		return TightConfig(), nil
+	case "stall-backup":
+		c := StallConfig()
+		c.StallKind = "backup"
+		return c, nil
+	case "stall-gc":
+		c := StallConfig()
+		c.StallKind = "gc"
+		return c, nil
 	}
 	return Config{}, fmt.Errorf("unknown config %q (want default, chaos, stalls or tight)", name)
 }
@@ -232,6 +241,8 @@ type World struct {
 
 	failure error
 	stats   Stats
+
+	gcMark map[store.Hash]string // chunks referenced when the running GC began (for I1)
 }
 
 // stream returns a random stream that depends only on the seed and the name,
@@ -334,7 +345,7 @@ func (w *World) newRepo(tag string) *backup.Repo {
 		*calls++
 		return fmt.Sprintf("%s-%04d", tag, *calls)
 	}
-	if w.cfg.Stalls {
+	if w.cfg.Stalls && w.cfg.StallKind != "gc" {
 		// Lets the simulator pause a backup between its duration check and the
 		// moment the snapshot is published.
 		r.BeforePublish = func() { w.sched.Yield(tag + ".publish") }
@@ -421,6 +432,7 @@ func (w *World) onFault() {
 	w.stats.Faults++
 	if a := w.sched.current; a != nil {
 		w.actorFaults[a.Name]++
+		w.trace.Addf("env: a fault hits %s's call: %s", a.Name, a.pending)
 	}
 }
 
@@ -553,7 +565,7 @@ func (w *World) pick(ready []*Actor, rng *rand.Rand) *Actor {
 func (w *World) maybeStall(a *Actor) bool {
 	r := w.envRng
 	if w.cfg.Stalls {
-		if strings.HasSuffix(a.pending, ".publish") && r.Float64() < 0.5 {
+		if w.cfg.StallKind != "gc" && strings.HasSuffix(a.pending, ".publish") && r.Float64() < 0.5 {
 			// A backup is paused just after its duration check, and a lot of time
 			// passes before it publishes.
 			d := w.cfg.Grace + time.Duration(r.Int63n(int64(2*w.cfg.Grace)))
@@ -563,7 +575,7 @@ func (w *World) maybeStall(a *Actor) bool {
 			w.trace.Addf("env: %s is paused just before it publishes, and %dms pass", a.Name, d.Milliseconds())
 			return true
 		}
-		if a.Name == "operator" && strings.Contains(a.pending, ".DeleteOld") && !w.gcStalled && r.Float64() < 0.5 {
+		if w.cfg.StallKind != "backup" && a.Name == "operator" && strings.Contains(a.pending, ".DeleteOld") && !w.gcStalled && r.Float64() < 0.5 {
 			// The GC process passed its deadline checks and is then paused. Its own
 			// clock view stays frozen, as if all its parallel sweeps had checked
 			// before the pause; time passes for everyone else.

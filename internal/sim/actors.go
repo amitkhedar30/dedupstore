@@ -139,6 +139,10 @@ func (w *World) deleteSnapshot(a *Actor, repo *backup.Repo, id string) {
 
 func (w *World) gc(a *Actor, repo *backup.Repo, del bool) {
 	w.trace.Addf("%s: gc start delete=%v", a.Name, del)
+	if err := w.markReferenced(); err != nil {
+		w.failf("harness", "reading the snapshots at the start of GC: %s", w.errStr(err))
+	}
+	defer func() { w.gcMark = nil }()
 	faultsBefore := w.actorFaults[a.Name]
 
 	load := repo.ChunkHashes
