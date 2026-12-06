@@ -31,6 +31,9 @@ const usage = `usage:
     <nodes> is id=host:port,id=host:port,...
     Replicas and write quorum come from DEDUP_REPLICAS (default 3)
     and DEDUP_WRITE_QUORUM (default 2).
+    deterministic simulation:
+    dedup simulate [--config default|chaos|stalls|tight] [--seeds N] [--start S]
+                   [--mutant NAME] [--keep-going] [--seed S [--trace]]
 `
 
 func main() {
@@ -126,6 +129,8 @@ func run(args []string) error {
 		return runGC(args[1:])
 	case "delete-snapshot":
 		return runDeleteSnapshot(args[1:])
+	case "simulate":
+		return runSimulate(args[1:])
 	default:
 		return usageErr()
 	}

@@ -25,9 +25,12 @@ type Config struct {
 	Replicas int
 	Quorum   int
 
-	// Grace is the garbage collection grace period. Backups may run for half
-	// of it, the same rule the command line enforces.
+	// Grace is the garbage collection grace period; GC stops sweeping after
+	// half of it.
 	Grace time.Duration
+	// MaxBackup is how long a backup may run before it refuses to publish.
+	// Zero means Grace/2, the command line's rule at its limit.
+	MaxBackup time.Duration
 	// TickMax: the clock advances by 1ms up to TickMax before every step.
 	TickMax time.Duration
 	// MaxSkew: every node's clock is offset from the virtual clock by a random
@@ -37,9 +40,23 @@ type Config struct {
 	Clients     int
 	ClientOps   int
 	OperatorOps int
+
+	Jumps  bool // the clock sometimes jumps by up to a few grace periods
+	Faults bool // crashes, lost calls, disk loss, corruption, unreadable snapshots
+	Pauses bool // an actor is sometimes starved for a while (scheduling only)
+	Stalls bool // processes are paused at the worst moments, with time passing
+
+	Mutant Mutant
 }
 
-// DefaultConfig is the configuration the tests use.
+func (c Config) maxBackup() time.Duration {
+	if c.MaxBackup > 0 {
+		return c.MaxBackup
+	}
+	return c.Grace / 2
+}
+
+// DefaultConfig is the configuration of part 1: no faults.
 func DefaultConfig() Config {
 	return Config{
 		Nodes: 5, Replicas: 3, Quorum: 2,
@@ -52,6 +69,47 @@ func DefaultConfig() Config {
 	}
 }
 
+// ChaosConfig adds clock jumps, every fault, and scheduling pauses. A backup may
+// run for a quarter of the grace period, which leaves slack under GC's deadline.
+func ChaosConfig() Config {
+	c := DefaultConfig()
+	c.Grace = 4 * time.Second
+	c.MaxBackup = c.Grace / 4
+	c.Jumps, c.Faults, c.Pauses = true, true, true
+	return c
+}
+
+// StallConfig also pauses processes at the worst moments: just before a
+// snapshot is published, and after GC's deadline check.
+func StallConfig() Config {
+	c := ChaosConfig()
+	c.Stalls = true
+	return c
+}
+
+// TightConfig is ChaosConfig with the backup limit at half the grace period,
+// the command line's rule at its limit, which leaves no slack.
+func TightConfig() Config {
+	c := ChaosConfig()
+	c.MaxBackup = c.Grace / 2
+	return c
+}
+
+// ConfigByName returns a named configuration.
+func ConfigByName(name string) (Config, error) {
+	switch name {
+	case "", "default":
+		return DefaultConfig(), nil
+	case "chaos":
+		return ChaosConfig(), nil
+	case "stalls":
+		return StallConfig(), nil
+	case "tight":
+		return TightConfig(), nil
+	}
+	return Config{}, fmt.Errorf("unknown config %q (want default, chaos, stalls or tight)", name)
+}
+
 // Options controls what a run records.
 type Options struct {
 	KeepTrace bool
@@ -59,30 +117,51 @@ type Options struct {
 
 // Stats counts what a run did, so tests can check that it exercised something.
 type Stats struct {
-	Backups             int
-	BackupsTooSlow      int
-	Restores            int
-	RestoresAfterDelete int // restores that failed because the snapshot had been deleted
-	Deleted             int
-	GCRuns              int
-	GCTooSlow           int
-	GCGarbage           int // unreferenced chunk copies GC found
-	GCDeleted           int // chunk copies GC deleted during the run
-	Scrubs              int
+	Backups                   int
+	BackupsTooSlow            int
+	BackupsFailed             int // failed after a fault hit one of their calls
+	Restores                  int
+	RestoresAfterDelete       int // failed because the snapshot had been deleted
+	RestoresFailedUnderFaults int
+	Deleted                   int
+	GCRuns                    int
+	GCTooSlow                 int
+	GCGarbage                 int // unreferenced chunk copies GC found (counted once per run)
+	GCDeleted                 int // chunk copies GC deleted during the run
+	ReadFaults                int // GC runs whose snapshot store was made unreadable
+	Scrubs                    int
+
+	Faults      int // calls hit by a fault
+	Crashes     int
+	Wipes       int
+	Corruptions int
+	Jumps       int
+	Pauses      int
+	Stalls      int
 }
 
 // Add accumulates o into s.
 func (s *Stats) Add(o Stats) {
 	s.Backups += o.Backups
 	s.BackupsTooSlow += o.BackupsTooSlow
+	s.BackupsFailed += o.BackupsFailed
 	s.Restores += o.Restores
 	s.RestoresAfterDelete += o.RestoresAfterDelete
+	s.RestoresFailedUnderFaults += o.RestoresFailedUnderFaults
 	s.Deleted += o.Deleted
 	s.GCRuns += o.GCRuns
 	s.GCTooSlow += o.GCTooSlow
 	s.GCGarbage += o.GCGarbage
 	s.GCDeleted += o.GCDeleted
+	s.ReadFaults += o.ReadFaults
 	s.Scrubs += o.Scrubs
+	s.Faults += o.Faults
+	s.Crashes += o.Crashes
+	s.Wipes += o.Wipes
+	s.Corruptions += o.Corruptions
+	s.Jumps += o.Jumps
+	s.Pauses += o.Pauses
+	s.Stalls += o.Stalls
 }
 
 // Result is the outcome of one run.
@@ -95,6 +174,19 @@ type Result struct {
 	Err    error    // the first invariant violation, if any
 }
 
+// Violation is a broken invariant.
+type Violation struct {
+	Seed int64
+	Inv  string
+	Step int
+	AtMs int64 // virtual milliseconds since the start of the run
+	Msg  string
+}
+
+func (v *Violation) Error() string {
+	return fmt.Sprintf("seed %d: invariant %s violated at step %d (t=%dms): %s", v.Seed, v.Inv, v.Step, v.AtMs, v.Msg)
+}
+
 // World is the state of one run.
 type World struct {
 	cfg  Config
@@ -102,10 +194,12 @@ type World struct {
 	tmp  string
 	t0   time.Time
 
-	clock   *Clock
-	trace   *Trace
-	sched   *Sched
-	tickRng *rand.Rand
+	clock    *Clock
+	trace    *Trace
+	sched    *Sched
+	tickRng  *rand.Rand
+	envRng   *rand.Rand
+	faultRng *rand.Rand
 
 	nodes    []*SimNode
 	nodeByID map[string]*SimNode
@@ -115,17 +209,26 @@ type World struct {
 	pool     [][]byte
 	setupErr error
 
-	suffix map[string]*int // snapshot-ID suffixes handed out, per repository handle
+	suffix map[string]*int // snapshot-ID counters, per repository handle
 
 	// The model: what ought to be true.
 	published []string // snapshot IDs, in the order clients saw them published
 	deleted   map[string]bool
 	expected  map[string]tree
 
-	// Bookkeeping for the S1 check.
+	// Bookkeeping for the S1 and I1 checks.
 	snapChunks map[string][]store.Hash
 	lastIDs    string
 	copyLoss   bool
+
+	// The environment.
+	quiet       bool           // no faults, jumps or stalls (the final checks)
+	actorFaults map[string]int // faults that hit each actor's calls
+	starved     *Actor
+	starveLeft  int
+	resumeJump  time.Duration // time that passes just before the starved actor resumes
+	gcFrozen    *time.Time    // while the GC process is "paused": the time it believes it is
+	gcStalled   bool
 
 	failure error
 	stats   Stats
@@ -147,21 +250,25 @@ func newWorld(seed int64, cfg Config, opt Options) (*World, error) {
 		return nil, err
 	}
 	w := &World{
-		cfg:        cfg,
-		seed:       seed,
-		tmp:        tmp,
-		t0:         time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC),
-		nodeByID:   make(map[string]*SimNode),
-		suffix:     make(map[string]*int),
-		deleted:    make(map[string]bool),
-		expected:   make(map[string]tree),
-		snapChunks: make(map[string][]store.Hash),
-		repoDir:    filepath.Join(tmp, "repo"),
+		cfg:         cfg,
+		seed:        seed,
+		tmp:         tmp,
+		t0:          time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC),
+		nodeByID:    make(map[string]*SimNode),
+		suffix:      make(map[string]*int),
+		deleted:     make(map[string]bool),
+		expected:    make(map[string]tree),
+		snapChunks:  make(map[string][]store.Hash),
+		actorFaults: make(map[string]int),
+		repoDir:     filepath.Join(tmp, "repo"),
 	}
 	w.clock = NewClock(w.t0)
 	w.trace = NewTrace(opt.KeepTrace)
 	w.sched = NewSched(w.stream("sched"))
+	w.sched.Pick = w.pick
 	w.tickRng = w.stream("tick")
+	w.envRng = w.stream("env")
+	w.faultRng = w.stream("faults")
 
 	skewRng := w.stream("skew")
 	var nodes []cluster.Node
@@ -170,11 +277,17 @@ func newWorld(seed int64, cfg Config, opt Options) (*World, error) {
 		if cfg.MaxSkew > 0 {
 			skew = time.Duration(skewRng.Int63n(int64(2*cfg.MaxSkew))) - cfg.MaxSkew
 		}
-		n := NewSimNode(fmt.Sprintf("node%d", i), w.clock, skew)
+		id := fmt.Sprintf("node%d", i)
+		n := NewSimNode(id, w.clock, skew)
 		n.yield = w.sched.Yield
 		n.onLoss = func() { w.copyLoss = true }
+		n.onFault = w.onFault
+		n.onDelete = w.checkDeleted
+		n.decide = w.decideFault
+		n.rng = w.stream("node-" + id)
+		n.mut = cfg.Mutant
 		w.nodes = append(w.nodes, n)
-		w.nodeByID[n.id] = n
+		w.nodeByID[id] = n
 		nodes = append(nodes, n)
 	}
 	cl, err := cluster.New(nodes, cfg.Replicas, cfg.Quorum)
@@ -215,11 +328,16 @@ func (w *World) newRepo(tag string) *backup.Repo {
 	}
 	calls := new(int)
 	w.suffix[tag] = calls
-	r.MaxDuration = w.cfg.Grace / 2
+	r.MaxDuration = w.cfg.maxBackup()
 	r.Now = w.clock.Now
 	r.NewSuffix = func() string {
 		*calls++
 		return fmt.Sprintf("%s-%04d", tag, *calls)
+	}
+	if w.cfg.Stalls {
+		// Lets the simulator pause a backup between its duration check and the
+		// moment the snapshot is published.
+		r.BeforePublish = func() { w.sched.Yield(tag + ".publish") }
 	}
 	return r
 }
@@ -230,9 +348,13 @@ func (w *World) errStr(err error) string {
 
 // violation builds the error that reports a broken invariant.
 func (w *World) violation(inv, format string, args ...any) error {
-	msg := strings.ReplaceAll(fmt.Sprintf(format, args...), w.tmp, "<tmp>")
-	return fmt.Errorf("seed %d: invariant %s violated at step %d (t=%dms): %s",
-		w.seed, inv, w.sched.Steps(), w.clock.Now().Sub(w.t0).Milliseconds(), msg)
+	return &Violation{
+		Seed: w.seed,
+		Inv:  inv,
+		Step: w.sched.Steps(),
+		AtMs: w.clock.Now().Sub(w.t0).Milliseconds(),
+		Msg:  strings.ReplaceAll(fmt.Sprintf(format, args...), w.tmp, "<tmp>"),
+	}
 }
 
 // failf records a violation and stops the calling actor. Only actor code may
@@ -258,6 +380,14 @@ func (w *World) liveIDs() []string {
 func (w *World) before(step int, a *Actor) {
 	d := time.Millisecond + time.Duration(w.tickRng.Int63n(int64(w.cfg.TickMax)))
 	w.clock.Advance(d)
+	if !w.quiet {
+		w.environment()
+		if w.resumeJump > 0 && a == w.starved {
+			w.clock.Advance(w.resumeJump)
+			w.trace.Addf("env: %s resumes after %dms", a.Name, w.resumeJump.Milliseconds())
+			w.resumeJump = 0
+		}
+	}
 	w.trace.Addf("step %d t=%dms %s: %s", step, w.clock.Now().Sub(w.t0).Milliseconds(), a.Name, a.pending)
 }
 
@@ -266,6 +396,194 @@ func (w *World) after(step int, a *Actor) error {
 		return w.failure
 	}
 	return w.checkS1()
+}
+
+// enterQuiet ends the chaos: every node is up and nothing else goes wrong.
+func (w *World) enterQuiet() {
+	w.quiet = true
+	for _, n := range w.nodes {
+		n.down = false
+	}
+	w.gcFrozen, w.gcStalled = nil, false
+	w.starved, w.starveLeft, w.resumeJump = nil, 0, 0
+}
+
+// gcNow is the clock the GC process believes in. While it is "paused" it keeps
+// believing it is the moment it was paused.
+func (w *World) gcNow() time.Time {
+	if w.gcFrozen != nil {
+		return *w.gcFrozen
+	}
+	return w.clock.Now()
+}
+
+func (w *World) onFault() {
+	w.stats.Faults++
+	if a := w.sched.current; a != nil {
+		w.actorFaults[a.Name]++
+	}
+}
+
+func (w *World) decideFault(n *SimNode, op string) Fault {
+	if w.quiet || !w.cfg.Faults {
+		return FaultNone
+	}
+	x := w.faultRng.Float64()
+	switch {
+	case x < 0.008:
+		return FaultDropRequest
+	case x < 0.016:
+		return FaultDropResponse
+	case x < 0.021 && (op == "PutBatch" || op == "DeleteOld"):
+		return FaultPartial
+	}
+	return FaultNone
+}
+
+// gcRequestPending reports whether some actor is between GC's deadline check
+// and the node call that deletes chunks.
+func (w *World) gcRequestPending() bool {
+	for _, x := range w.sched.actors {
+		if x.started && !x.done && strings.Contains(x.pending, ".DeleteOld") {
+			return true
+		}
+	}
+	return false
+}
+
+// environment runs before every step.
+func (w *World) environment() {
+	r := w.envRng
+	if w.cfg.Jumps {
+		jump := r.Float64() < 0.01
+		size := w.cfg.Grace/4 + time.Duration(r.Int63n(int64(w.cfg.Grace*9/4)))
+		// Outside the stall experiment, time never jumps while a GC request is
+		// between its deadline check and the node call: the design assumes that
+		// gap is short. The stall experiment breaks the assumption on purpose.
+		if jump && !w.gcRequestPending() {
+			w.clock.Advance(size)
+			w.stats.Jumps++
+			w.trace.Addf("env: the clock jumps %dms", size.Milliseconds())
+		}
+	}
+	if w.cfg.Faults {
+		w.crashes(r)
+		w.damage(r)
+	}
+}
+
+func (w *World) crashes(r *rand.Rand) {
+	var down, up []*SimNode
+	for _, n := range w.nodes {
+		if n.down {
+			down = append(down, n)
+		} else {
+			up = append(up, n)
+		}
+	}
+	if len(down) < 3 && len(up) > 0 && r.Float64() < 0.02 {
+		n := up[r.Intn(len(up))]
+		n.down = true
+		w.stats.Crashes++
+		w.trace.Addf("env: %s crashes", n.id)
+	} else if len(down) > 0 && r.Float64() < 0.06 {
+		n := down[r.Intn(len(down))]
+		n.down = false
+		w.trace.Addf("env: %s restarts", n.id)
+	}
+}
+
+// damage loses data, but only data that is fully replicated: the environment
+// alone can never destroy the last copy of anything, so any loss that shows up
+// is the system's doing.
+func (w *World) damage(r *rand.Rand) {
+	if r.Float64() < 0.012 {
+		n := w.nodes[r.Intn(len(w.nodes))]
+		if hs := n.Hashes(); len(hs) > 0 {
+			h := hs[r.Intn(len(hs))]
+			if n.Good(h) && w.goodCopies(h) >= w.cfg.Replicas {
+				n.Corrupt(h)
+				w.stats.Corruptions++
+				w.trace.Addf("env: a copy of chunk %x on %s is corrupted", h[:8], n.id)
+			}
+		}
+	}
+	if r.Float64() < 0.002 {
+		n := w.nodes[r.Intn(len(w.nodes))]
+		if len(n.chunks) > 0 && w.canWipe(n) {
+			n.Wipe()
+			w.stats.Wipes++
+			w.trace.Addf("env: %s loses its disk", n.id)
+		}
+	}
+}
+
+// pick chooses the next actor. With pauses or stalls enabled it sometimes
+// starves one actor for a while, which lets the others race ahead.
+func (w *World) pick(ready []*Actor, rng *rand.Rand) *Actor {
+	candidates := ready
+	pauses := (w.cfg.Pauses || w.cfg.Stalls) && !w.quiet
+	if pauses && w.starveLeft > 0 {
+		w.starveLeft--
+		var others []*Actor
+		for _, x := range ready {
+			if x != w.starved {
+				others = append(others, x)
+			}
+		}
+		if len(others) > 0 {
+			candidates = others
+		}
+	}
+	a := candidates[rng.Intn(len(candidates))]
+	if pauses && w.starveLeft == 0 && len(ready) > 1 && w.maybeStall(a) {
+		var others []*Actor
+		for _, x := range ready {
+			if x != a {
+				others = append(others, x)
+			}
+		}
+		a = others[rng.Intn(len(others))]
+	}
+	return a
+}
+
+// maybeStall may start pausing the actor that was about to run. It returns
+// true if it did.
+func (w *World) maybeStall(a *Actor) bool {
+	r := w.envRng
+	if w.cfg.Stalls {
+		if strings.HasSuffix(a.pending, ".publish") && r.Float64() < 0.5 {
+			// A backup is paused just after its duration check, and a lot of time
+			// passes before it publishes.
+			d := w.cfg.Grace + time.Duration(r.Int63n(int64(2*w.cfg.Grace)))
+			w.clock.Advance(d)
+			w.starved, w.starveLeft = a, 20+r.Intn(50)
+			w.stats.Stalls++
+			w.trace.Addf("env: %s is paused just before it publishes, and %dms pass", a.Name, d.Milliseconds())
+			return true
+		}
+		if a.Name == "operator" && strings.Contains(a.pending, ".DeleteOld") && !w.gcStalled && r.Float64() < 0.5 {
+			// The GC process passed its deadline checks and is then paused. Its own
+			// clock view stays frozen, as if all its parallel sweeps had checked
+			// before the pause; time passes for everyone else.
+			t := w.clock.Now()
+			w.gcFrozen = &t
+			w.gcStalled = true
+			w.resumeJump = w.cfg.Grace + time.Duration(r.Int63n(int64(2*w.cfg.Grace)))
+			w.starved, w.starveLeft = a, 20+r.Intn(50)
+			w.stats.Stalls++
+			w.trace.Addf("env: the gc process is paused after its deadline check; it will resume %dms later", w.resumeJump.Milliseconds())
+			return true
+		}
+	}
+	if r.Float64() < 0.01 {
+		w.starved, w.starveLeft = a, 10+r.Intn(50)
+		w.stats.Pauses++
+		w.trace.Addf("env: %s is paused for up to %d steps", a.Name, w.starveLeft)
+		return true
+	}
+	return false
 }
 
 // Run executes one simulation and returns its result. It never panics.
@@ -295,6 +613,7 @@ func Run(seed int64, cfg Config, opt Options) (res Result) {
 
 	err = w.sched.Run(Hooks{Before: w.before, After: w.after})
 	if err == nil {
+		w.enterQuiet()
 		err = w.finalChecks()
 	}
 	if err != nil && !strings.HasPrefix(err.Error(), "seed ") {

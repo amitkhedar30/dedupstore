@@ -5,12 +5,27 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"math/rand"
 	"sort"
 	"time"
 
 	"github.com/amitkhedar30/dedupstore/internal/cluster"
 	"github.com/amitkhedar30/dedupstore/internal/store"
 )
+
+// Fault is what the environment does to one call.
+type Fault int
+
+const (
+	FaultNone         Fault = iota
+	FaultDown               // the node is crashed or unreachable: an error, no effect
+	FaultDropRequest        // the request is lost: an error, no effect
+	FaultDropResponse       // the request is applied but the reply is lost: an error, with effect
+	FaultPartial            // only part of the request is applied, then an error
+)
+
+// ErrUnreachable is what a caller sees when a call is lost or the node is down.
+var ErrUnreachable = errors.New("sim: node unreachable")
 
 type simChunk struct {
 	data  []byte
@@ -31,8 +46,14 @@ type SimNode struct {
 	clock *Clock
 	skew  time.Duration // offset of this node's clock from the virtual clock
 
-	yield  func(desc string)
-	onLoss func() // called whenever a good copy may have been lost
+	yield    func(desc string)
+	onLoss   func()                                 // a good copy may have been lost
+	onFault  func()                                 // a fault hit the current call
+	onDelete func(n *SimNode, deleted []store.Hash) // DeleteOld removed these copies
+	decide   func(n *SimNode, op string) Fault
+	rng      *rand.Rand
+	mut      Mutant
+	down     bool
 
 	chunks map[store.Hash]*simChunk
 }
@@ -41,14 +62,25 @@ var _ cluster.Node = (*SimNode)(nil)
 
 // NewSimNode returns an empty node.
 func NewSimNode(id string, clock *Clock, skew time.Duration) *SimNode {
-	return &SimNode{id: id, clock: clock, skew: skew, chunks: make(map[store.Hash]*simChunk)}
+	return &SimNode{
+		id:     id,
+		clock:  clock,
+		skew:   skew,
+		rng:    rand.New(rand.NewSource(1)),
+		chunks: make(map[store.Hash]*simChunk),
+	}
 }
 
 func (n *SimNode) now() time.Time { return n.clock.Now().Add(n.skew) }
 
-func (n *SimNode) y(format string, args ...any) {
-	if n.yield != nil {
-		n.yield(fmt.Sprintf(format, args...))
+func (n *SimNode) y(op, detail string) {
+	if n.yield == nil {
+		return
+	}
+	if detail != "" {
+		n.yield(n.id + "." + op + " " + detail)
+	} else {
+		n.yield(n.id + "." + op)
 	}
 }
 
@@ -58,26 +90,66 @@ func (n *SimNode) lost() {
 	}
 }
 
+// begin starts every call: it yields, then asks the environment what happens
+// to this call. A non-nil error means the call has no effect.
+func (n *SimNode) begin(op, detail string) (Fault, error) {
+	n.y(op, detail)
+	f := FaultNone
+	switch {
+	case n.down:
+		f = FaultDown
+	case n.decide != nil:
+		f = n.decide(n, op)
+	}
+	if f != FaultNone && n.onFault != nil {
+		n.onFault()
+	}
+	if f == FaultDown || f == FaultDropRequest {
+		return f, fmt.Errorf("%w: %s", ErrUnreachable, n.id)
+	}
+	return f, nil
+}
+
+func (n *SimNode) replyLost() error {
+	return fmt.Errorf("%w: the reply from %s was lost", ErrUnreachable, n.id)
+}
+
+func lostReply(f Fault) bool { return f == FaultDropResponse || f == FaultPartial }
+
 // ID returns the node's ID.
 func (n *SimNode) ID() string { return n.id }
 
 // Has reports whether the chunk is stored. It does not touch the chunk.
 func (n *SimNode) Has(h store.Hash) (bool, error) {
-	n.y("%s.Has", n.id)
+	f, err := n.begin("Has", "")
+	if err != nil {
+		return false, err
+	}
 	_, ok := n.chunks[h]
+	if lostReply(f) {
+		return false, n.replyLost()
+	}
 	return ok, nil
 }
 
 // HasBatch reports which chunks are stored and refreshes each one found.
 func (n *SimNode) HasBatch(hashes []store.Hash) ([]bool, error) {
-	n.y("%s.HasBatch n=%d", n.id, len(hashes))
+	f, err := n.begin("HasBatch", fmt.Sprintf("n=%d", len(hashes)))
+	if err != nil {
+		return nil, err
+	}
 	out := make([]bool, len(hashes))
 	now := n.now()
 	for i, h := range hashes {
 		if c, ok := n.chunks[h]; ok {
-			c.mtime = now
+			if n.mut != MutSkipTouch {
+				c.mtime = now
+			}
 			out[i] = true
 		}
+	}
+	if lostReply(f) {
+		return nil, n.replyLost()
 	}
 	return out, nil
 }
@@ -85,26 +157,45 @@ func (n *SimNode) HasBatch(hashes []store.Hash) ([]bool, error) {
 // PutBatch stores the chunks. A chunk whose data does not match its hash
 // rejects the whole batch. Chunks already stored are left as they are.
 func (n *SimNode) PutBatch(chunks []cluster.Chunk) error {
-	n.y("%s.PutBatch n=%d", n.id, len(chunks))
+	f, err := n.begin("PutBatch", fmt.Sprintf("n=%d", len(chunks)))
+	if err != nil {
+		return err
+	}
 	for _, c := range chunks {
 		if sha256.Sum256(c.Data) != c.Hash {
 			return store.ErrHashMismatch
 		}
 	}
+	apply := chunks
+	if f == FaultPartial {
+		apply = chunks[:n.rng.Intn(len(chunks)+1)]
+	}
 	now := n.now()
-	for _, c := range chunks {
+	for _, c := range apply {
 		if _, ok := n.chunks[c.Hash]; ok {
 			continue
 		}
+		if n.mut == MutLyingAck && n.rng.Intn(5) == 0 {
+			continue // the node says it stored the chunk, but it did not
+		}
 		n.chunks[c.Hash] = &simChunk{data: append([]byte(nil), c.Data...), mtime: now}
+	}
+	if lostReply(f) {
+		return n.replyLost()
 	}
 	return nil
 }
 
 // Get returns the chunk after checking its hash.
 func (n *SimNode) Get(h store.Hash) ([]byte, error) {
-	n.y("%s.Get", n.id)
+	f, err := n.begin("Get", "")
+	if err != nil {
+		return nil, err
+	}
 	c, ok := n.chunks[h]
+	if lostReply(f) {
+		return nil, n.replyLost()
+	}
 	if !ok {
 		return nil, store.ErrNotFound
 	}
@@ -117,7 +208,10 @@ func (n *SimNode) Get(h store.Hash) ([]byte, error) {
 // Verify re-hashes the chunks. With quarantine set, corrupt copies are moved
 // aside, so they are no longer served.
 func (n *SimNode) Verify(hashes []store.Hash, quarantine bool) ([]store.Status, error) {
-	n.y("%s.Verify n=%d quarantine=%v", n.id, len(hashes), quarantine)
+	f, err := n.begin("Verify", fmt.Sprintf("n=%d quarantine=%v", len(hashes), quarantine))
+	if err != nil {
+		return nil, err
+	}
 	out := make([]store.Status, len(hashes))
 	for i, h := range hashes {
 		c, ok := n.chunks[h]
@@ -134,12 +228,18 @@ func (n *SimNode) Verify(hashes []store.Hash, quarantine bool) ([]store.Status, 
 			out[i] = store.StatusOK
 		}
 	}
+	if lostReply(f) {
+		return nil, n.replyLost()
+	}
 	return out, nil
 }
 
 // List returns up to limit chunk hashes in hash order, strictly after `after`.
 func (n *SimNode) List(after *store.Hash, limit int) ([]store.Hash, bool, error) {
-	n.y("%s.List", n.id)
+	f, err := n.begin("List", "")
+	if err != nil {
+		return nil, false, err
+	}
 	if limit <= 0 {
 		return nil, false, errors.New("store: List limit must be positive")
 	}
@@ -151,32 +251,65 @@ func (n *SimNode) List(after *store.Hash, limit int) ([]store.Hash, bool, error)
 		all = append(all, h)
 	}
 	sort.Slice(all, func(i, j int) bool { return bytes.Compare(all[i][:], all[j][:]) < 0 })
+	out, more := all, false
 	if len(all) > limit {
-		return all[:limit], true, nil
+		out, more = all[:limit], true
 	}
-	return all, false, nil
+	if lostReply(f) {
+		return nil, false, n.replyLost()
+	}
+	return out, more, nil
 }
 
 // DeleteOld removes each chunk only if it is at least minAge old by this
 // node's clock. The whole call is atomic: nothing else runs inside it.
 func (n *SimNode) DeleteOld(hashes []store.Hash, minAge time.Duration) ([]store.DeleteStatus, int64, error) {
-	n.y("%s.DeleteOld n=%d", n.id, len(hashes))
+	f, err := n.begin("DeleteOld", fmt.Sprintf("n=%d", len(hashes)))
+	if err != nil {
+		return nil, 0, err
+	}
+	limit := len(hashes)
+	if f == FaultPartial {
+		limit = n.rng.Intn(len(hashes) + 1)
+	}
 	out := make([]store.DeleteStatus, len(hashes))
-	var freed int64
+	var victims []store.Hash
 	now := n.now()
-	for i, h := range hashes {
+	for i := 0; i < limit; i++ {
+		h := hashes[i]
 		c, ok := n.chunks[h]
 		switch {
 		case !ok:
 			out[i] = store.DeleteMissing
-		case now.Sub(c.mtime) < minAge:
+		case n.mut != MutIgnoreAge && now.Sub(c.mtime) < minAge:
 			out[i] = store.DeleteTooYoung
 		default:
-			delete(n.chunks, h)
-			freed += int64(len(c.data))
 			out[i] = store.DeleteDeleted
-			n.lost()
+			victims = append(victims, h)
 		}
+	}
+	if n.mut == MutNonAtomicDelete && len(victims) > 0 {
+		// The planted bug: the age was checked above, but other actors may run
+		// before the deletes below, and nothing is checked again.
+		n.y("DeleteOld", "(between the age check and the delete)")
+	}
+	var freed int64
+	var deleted []store.Hash
+	for _, h := range victims {
+		if c, ok := n.chunks[h]; ok {
+			freed += int64(len(c.data))
+			delete(n.chunks, h)
+			deleted = append(deleted, h)
+		}
+	}
+	if len(deleted) > 0 {
+		n.lost()
+		if n.onDelete != nil {
+			n.onDelete(n, deleted)
+		}
+	}
+	if lostReply(f) {
+		return nil, 0, n.replyLost()
 	}
 	return out, freed, nil
 }

@@ -108,7 +108,11 @@ func TestSimReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	res := Run(seed, DefaultConfig(), Options{KeepTrace: true})
+	cfg, err := ConfigByName(os.Getenv("SIM_CONFIG"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := Run(seed, cfg, Options{KeepTrace: true})
 	for _, l := range res.Trace {
 		t.Log(l)
 	}

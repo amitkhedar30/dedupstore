@@ -6,7 +6,11 @@ import (
 
 	"github.com/amitkhedar30/dedupstore/internal/backup"
 	"github.com/amitkhedar30/dedupstore/internal/cluster"
+	"github.com/amitkhedar30/dedupstore/internal/store"
 )
+
+// errReadFault is injected when the snapshot store is made unreadable.
+var errReadFault = errors.New("sim: the snapshot store could not be read")
 
 // clientFn is a backup client: it edits its own source tree, backs it up,
 // restores snapshots to check them, and deletes snapshots.
@@ -64,12 +68,14 @@ func (w *World) backup(a *Actor, repo *backup.Repo, tag, src string, files tree,
 	}
 	want := cloneTree(files) // what this snapshot must contain
 	before := *w.suffix[tag]
+	faultsBefore := w.actorFaults[a.Name]
 	w.trace.Addf("%s: backup (%s) files=%d", a.Name, desc, len(files))
 
 	id, st, err := repo.Backup(src)
 
 	// The handle numbers a snapshot only when it publishes one.
 	published := *w.suffix[tag] - before
+	hit := w.actorFaults[a.Name] != faultsBefore
 	switch {
 	case err == nil:
 		if published != 1 {
@@ -85,23 +91,35 @@ func (w *World) backup(a *Actor, repo *backup.Repo, tag, src string, files tree,
 		}
 		w.stats.BackupsTooSlow++
 		w.trace.Addf("%s: backup refused, it ran too long", a.Name)
+	case hit:
+		if published != 0 {
+			w.failf("S3", "a failed backup published %d snapshots, want 0", published)
+		}
+		w.stats.BackupsFailed++
+		w.trace.Addf("%s: backup failed after a fault, which is allowed: %s", a.Name, w.errStr(err))
 	default:
-		w.failf("S3", "backup failed although no fault is injected: %s", w.errStr(err))
+		w.failf("S3", "backup failed although none of its calls met a fault: %s", w.errStr(err))
 	}
 }
 
 func (w *World) restoreCheck(a *Actor, repo *backup.Repo, id string) {
+	faultsBefore := w.actorFaults[a.Name]
 	out := w.restoreCompare(repo, id)
+	hit := w.actorFaults[a.Name] != faultsBefore
 	switch {
 	case out.harness != nil:
 		w.failf("harness", "%v", out.harness)
 	case out.err != nil:
-		if w.deleted[id] {
+		switch {
+		case w.deleted[id]:
 			w.stats.RestoresAfterDelete++
 			w.trace.Addf("%s: restore of deleted snapshot %s failed, which is allowed", a.Name, id)
-			return
+		case hit:
+			w.stats.RestoresFailedUnderFaults++
+			w.trace.Addf("%s: restore of %s failed after a fault, which is allowed: %s", a.Name, id, w.errStr(out.err))
+		default:
+			w.failf("S2", "restoring live snapshot %s failed although none of its calls met a fault: %s", id, w.errStr(out.err))
 		}
-		w.failf("S2", "restoring live snapshot %s failed: %s", id, w.errStr(out.err))
 	case out.mismatch != "":
 		w.failf("S2", "restoring snapshot %s returned wrong data: %s", id, out.mismatch)
 	default:
@@ -121,18 +139,47 @@ func (w *World) deleteSnapshot(a *Actor, repo *backup.Repo, id string) {
 
 func (w *World) gc(a *Actor, repo *backup.Repo, del bool) {
 	w.trace.Addf("%s: gc start delete=%v", a.Name, del)
-	rep, err := w.cl.GC(repo.ChunkHashes, cluster.GCOptions{
+	faultsBefore := w.actorFaults[a.Name]
+
+	load := repo.ChunkHashes
+	readFault := w.cfg.Faults && !w.quiet && w.faultRng.Float64() < 0.05
+	if readFault {
+		w.stats.ReadFaults++
+		w.trace.Addf("%s: the snapshot store becomes unreadable for this run", a.Name)
+		load = func() ([]store.Hash, error) {
+			if w.cfg.Mutant == MutEmptyOnLoadError {
+				return nil, nil // the planted bug: unreadable counts as "references nothing"
+			}
+			return nil, errReadFault
+		}
+	}
+
+	rep, err := w.cl.GC(load, cluster.GCOptions{
 		Grace:  w.cfg.Grace,
 		Delete: del,
 		Force:  true, // the empty-live-set guard is a command-line safety, tested elsewhere
-		Now:    w.clock.Now,
+		Now:    w.gcNow,
 	})
+	w.gcFrozen, w.gcStalled = nil, false
+	hit := w.actorFaults[a.Name] != faultsBefore
+
 	switch {
-	case err == nil:
-		if rep.Problems() {
-			w.failf("GC", "node errors although no fault is injected: %v", rep.NodeErrors)
+	case readFault:
+		// I4: if the snapshots cannot be read, GC must stop and delete nothing.
+		if err == nil {
+			w.failf("I4", "garbage collection carried on although the snapshots could not be read")
 		}
-		if del && rep.Deleted+rep.TooYoung+rep.Gone != rep.Garbage {
+		if !errors.Is(err, errReadFault) {
+			w.failf("I4", "garbage collection failed for another reason: %s", w.errStr(err))
+		}
+		if rep.Deleted != 0 {
+			w.failf("I4", "garbage collection deleted %d copies although the snapshots could not be read", rep.Deleted)
+		}
+	case err == nil:
+		if rep.Problems() && !hit {
+			w.failf("GC", "node errors although none of its calls met a fault: %v", rep.NodeErrors)
+		}
+		if del && !hit && rep.Deleted+rep.TooYoung+rep.Gone != rep.Garbage {
 			w.failf("GC", "report does not add up: deleted %d + young %d + gone %d != garbage %d",
 				rep.Deleted, rep.TooYoung, rep.Gone, rep.Garbage)
 		}
@@ -157,8 +204,7 @@ func (w *World) scrub(a *Actor, repo *backup.Repo, repair bool) {
 	if err != nil {
 		w.failf("harness", "listing chunks for scrub: %s", w.errStr(err))
 	}
-	rep := cluster.ScrubReport{}
-	rep = w.cl.Scrub(hs, cluster.ScrubOptions{Repair: repair})
+	rep := w.cl.Scrub(hs, cluster.ScrubOptions{Repair: repair})
 	if rep.Chunks != len(hs) {
 		w.failf("scrub", "checked %d chunks, asked for %d", rep.Chunks, len(hs))
 	}
