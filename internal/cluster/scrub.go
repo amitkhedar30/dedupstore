@@ -3,7 +3,6 @@ package cluster
 import (
 	"fmt"
 	"sort"
-	"sync"
 
 	"github.com/amitkhedar30/dedupstore/internal/store"
 )
@@ -112,24 +111,19 @@ func (c *Cluster) scrubChunks(hashes []store.Hash, repair bool, rep *ScrubReport
 		err error
 	}
 	answers := make([]answer, len(ids))
-	var wg sync.WaitGroup
-	for k, id := range ids {
-		wg.Add(1)
-		go func(k int, id string) {
-			defer wg.Done()
-			idx := asked[id]
-			hs := make([]store.Hash, len(idx))
-			for j, i := range idx {
-				hs[j] = hashes[i]
-			}
-			st, err := nodeByID[id].Verify(hs, repair) // quarantine corrupt files only when repairing
-			if err == nil && len(st) != len(hs) {
-				err = fmt.Errorf("node %s answered %d of %d hashes", id, len(st), len(hs))
-			}
-			answers[k] = answer{st: st, err: err}
-		}(k, id)
-	}
-	wg.Wait()
+	c.each(len(ids), func(k int) {
+		id := ids[k]
+		idx := asked[id]
+		hs := make([]store.Hash, len(idx))
+		for j, i := range idx {
+			hs[j] = hashes[i]
+		}
+		st, err := nodeByID[id].Verify(hs, repair) // quarantine corrupt files only when repairing
+		if err == nil && len(st) != len(hs) {
+			err = fmt.Errorf("node %s answered %d of %d hashes", id, len(st), len(hs))
+		}
+		answers[k] = answer{st: st, err: err}
+	})
 
 	for k, id := range ids {
 		if answers[k].err != nil {
@@ -219,14 +213,9 @@ func (c *Cluster) scrubChunks(hashes []store.Hash, repair bool, rep *ScrubReport
 	}
 	targetIDs := sortedKeys(perNode)
 	errs := make([]error, len(targetIDs))
-	for k, id := range targetIDs {
-		wg.Add(1)
-		go func(k int, id string) {
-			defer wg.Done()
-			errs[k] = nodeByID[id].PutBatch(perNode[id])
-		}(k, id)
-	}
-	wg.Wait()
+	c.each(len(targetIDs), func(k int) {
+		errs[k] = nodeByID[targetIDs[k]].PutBatch(perNode[targetIDs[k]])
+	})
 	for k, id := range targetIDs {
 		if errs[k] == nil {
 			rep.RepairedCopies += len(perNode[id])

@@ -29,6 +29,29 @@ const (
 	DefaultMaxBackup = 12 * time.Hour
 )
 
+// ErrRunTooLong means a backup ran for at least its MaxDuration, so it
+// refused to publish a snapshot. Nothing was published and nothing is lost:
+// chunks already stored are not rewritten when the backup is run again.
+var ErrRunTooLong = errors.New("backup: run exceeded its time limit")
+
+func (r *Repo) now() time.Time {
+	if r.Now != nil {
+		return r.Now()
+	}
+	return time.Now()
+}
+
+func (r *Repo) newSuffix() (string, error) {
+	if r.NewSuffix != nil {
+		return r.NewSuffix(), nil
+	}
+	var rnd [4]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(rnd[:]), nil
+}
+
 // Repo is a backup repository: a chunk store plus a directory of snapshots.
 type Repo struct {
 	root    string // absolute path of the repository
@@ -43,6 +66,14 @@ type Repo struct {
 	// snapshot. Garbage collection is only safe against a running backup if
 	// the grace period is at least twice this. Zero means no limit.
 	MaxDuration time.Duration
+
+	// Now is the clock Backup uses. nil means the real clock.
+	Now func() time.Time
+	// BeforePublish, if set, is called after the duration check and just
+	// before the snapshot is published. The simulator uses it as a seam.
+	BeforePublish func()
+	// NewSuffix, if set, supplies the random-looking suffix of snapshot IDs.
+	NewSuffix func() string
 }
 
 // Stats describes what one Backup call did.
@@ -107,7 +138,7 @@ func within(parent, child string) bool {
 // points at missing data.
 func (r *Repo) Backup(srcDir string) (string, Stats, error) {
 	var st Stats
-	started := time.Now()
+	started := r.now()
 	absSrc, err := filepath.Abs(srcDir)
 	if err != nil {
 		return "", st, err
@@ -126,7 +157,7 @@ func (r *Repo) Backup(srcDir string) (string, Stats, error) {
 	batch := r.chunks.NewBatch()
 	defer batch.Abort() // removes leftover temp files on early return; no-op after Commit
 
-	snap := &manifest.Snapshot{Version: manifest.Version, Created: time.Now().UTC()}
+	snap := &manifest.Snapshot{Version: manifest.Version, Created: r.now().UTC()}
 	last := time.Now()
 	err = filepath.WalkDir(absSrc, func(p string, d fs.DirEntry, werr error) error {
 		if werr != nil {
@@ -175,9 +206,14 @@ func (r *Repo) Backup(srcDir string) (string, Stats, error) {
 	// only deletes chunks at least one grace period old and stops itself after
 	// half of that, so a snapshot is safe to publish only if this run took
 	// less than half the grace period.
-	if r.MaxDuration > 0 && time.Since(started) >= r.MaxDuration {
-		return "", st, fmt.Errorf("backup: this run took %v, at least the allowed %v (half the garbage collection grace period), so chunks it relied on may have been collected; no snapshot was published. Run it again: data already stored is not rewritten",
-			time.Since(started).Round(time.Second), r.MaxDuration)
+	if r.MaxDuration > 0 {
+		if elapsed := r.now().Sub(started); elapsed >= r.MaxDuration {
+			return "", st, fmt.Errorf("%w: this run took %v, at least the allowed %v (half the garbage collection grace period), so chunks it relied on may have been collected; no snapshot was published. Run it again: data already stored is not rewritten",
+				ErrRunTooLong, elapsed.Round(time.Millisecond), r.MaxDuration)
+		}
+	}
+	if r.BeforePublish != nil {
+		r.BeforePublish()
 	}
 
 	// Every chunk is durable by now, so it is safe to publish the snapshot.
@@ -223,11 +259,11 @@ func (r *Repo) backupFile(b store.BatchWriter, path, rel string, st *Stats) (man
 
 // saveSnapshot assigns an ID and atomically writes the snapshot file.
 func (r *Repo) saveSnapshot(s *manifest.Snapshot) (string, error) {
-	var rnd [4]byte
-	if _, err := rand.Read(rnd[:]); err != nil {
+	suffix, err := r.newSuffix()
+	if err != nil {
 		return "", err
 	}
-	s.ID = s.Created.UTC().Format("20060102T150405Z") + "-" + hex.EncodeToString(rnd[:])
+	s.ID = s.Created.UTC().Format("20060102T150405Z") + "-" + suffix
 
 	tmp, err := os.CreateTemp(r.snapDir, "*.tmpdedup")
 	if err != nil {

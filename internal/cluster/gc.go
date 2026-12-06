@@ -3,7 +3,6 @@ package cluster
 import (
 	"errors"
 	"fmt"
-	"sync"
 	"time"
 
 	"github.com/amitkhedar30/dedupstore/internal/store"
@@ -51,6 +50,16 @@ type GCOptions struct {
 	// Force allows GC to proceed when no snapshot references any chunk even
 	// though nodes hold chunks.
 	Force bool
+
+	// Now is the clock GC uses for its deadline. nil means the real clock.
+	Now func() time.Time
+}
+
+func (o GCOptions) clock() time.Time {
+	if o.Now != nil {
+		return o.Now()
+	}
+	return now()
 }
 
 // GCReport describes what a GC run found and did. Counts are chunk copies on
@@ -102,7 +111,7 @@ func (c *Cluster) GC(loadLive func() ([]store.Hash, error), opt GCOptions) (GCRe
 	if opt.Grace <= 0 {
 		return rep, errors.New("cluster: the grace period must be positive")
 	}
-	mark := now()
+	mark := opt.clock()
 	deadline := mark.Add(opt.Grace / 2)
 
 	liveList, err := loadLive()
@@ -124,15 +133,9 @@ func (c *Cluster) GC(loadLive func() ([]store.Hash, error), opt GCOptions) (GCRe
 	}
 
 	results := make([]gcNodeResult, len(c.nodes))
-	var wg sync.WaitGroup
-	for i, n := range c.nodes {
-		wg.Add(1)
-		go func(i int, n Node) {
-			defer wg.Done()
-			results[i] = gcNode(n, live, opt, deadline)
-		}(i, n)
-	}
-	wg.Wait()
+	c.each(len(c.nodes), func(i int) {
+		results[i] = gcNode(c.nodes[i], live, opt, deadline)
+	})
 
 	tooSlow := false
 	for i, n := range c.nodes {
@@ -170,7 +173,7 @@ func gcNode(n Node, live map[store.Hash]struct{}, opt GCOptions, deadline time.T
 		if len(toDelete) == 0 {
 			return nil
 		}
-		if now().After(deadline) {
+		if opt.clock().After(deadline) {
 			return ErrGCTooSlow
 		}
 		st, freed, err := n.DeleteOld(toDelete, opt.Grace)
