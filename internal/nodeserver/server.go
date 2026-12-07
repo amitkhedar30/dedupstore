@@ -187,6 +187,18 @@ func toPBDelete(s store.DeleteStatus) pb.DeleteStatus {
 // DeleteOld deletes each chunk only if it is at least MinAgeMs old by this
 // node's own clock. The age check and the delete are atomic with respect to Has
 // with Touch set.
+// BeginGC starts a garbage collection session on this node.
+func (sv *server) BeginGC(ctx context.Context, req *pb.BeginGCRequest) (*pb.BeginGCResponse, error) {
+	if req.LeaseMs <= 0 {
+		return nil, status.Error(codes.InvalidArgument, "lease_ms must be positive")
+	}
+	token := sv.s.BeginGC(time.Duration(req.LeaseMs) * time.Millisecond)
+	return &pb.BeginGCResponse{Token: token}, nil
+}
+
+// DeleteOld deletes each chunk only if it is at least MinAgeMs old by this
+// node's own clock, and only under the current lease. The age check and the
+// delete are atomic with respect to Has with Touch set.
 func (sv *server) DeleteOld(ctx context.Context, req *pb.DeleteOldRequest) (*pb.DeleteOldResponse, error) {
 	if req.MinAgeMs < 0 {
 		return nil, status.Error(codes.InvalidArgument, "min_age_ms must not be negative")
@@ -202,7 +214,10 @@ func (sv *server) DeleteOld(ctx context.Context, req *pb.DeleteOldRequest) (*pb.
 		if err != nil {
 			return nil, err
 		}
-		st, size, err := sv.s.DeleteOld(h, minAge)
+		st, size, err := sv.s.DeleteOldLeased(h, minAge, req.Token)
+		if errors.Is(err, store.ErrLeaseExpired) {
+			return nil, status.Error(codes.FailedPrecondition, "the garbage collection lease has expired or was replaced")
+		}
 		if err != nil {
 			return nil, status.Error(codes.Internal, err.Error())
 		}

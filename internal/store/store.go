@@ -29,7 +29,8 @@ type Store struct {
 	// mu makes "refresh this chunk's modification time" (Touch) and "delete
 	// this chunk if it is old enough" (DeleteOld) atomic with respect to each
 	// other. See gc.go.
-	mu sync.Mutex
+	mu    sync.Mutex
+	lease leaseState // the current garbage collection lease, guarded by mu
 }
 
 // Open opens (creating if needed) a chunk store rooted at dir.

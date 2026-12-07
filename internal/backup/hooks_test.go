@@ -37,7 +37,7 @@ func TestRunTooLongIsAnIdentifiableError(t *testing.T) {
 	calls := 0
 	r.Now = func() time.Time {
 		calls++
-		if calls <= 2 { // the start time and the snapshot's creation time
+		if calls <= 1 { // the start time
 			return base
 		}
 		return base.Add(2 * time.Second) // the duration check

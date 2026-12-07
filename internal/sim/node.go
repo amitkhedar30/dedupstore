@@ -33,21 +33,21 @@ type simChunk struct {
 	bad   bool      // ground truth: a fault corrupted this copy
 }
 
-// SimNode is an in-memory chunk node. It follows the same rules as a real node
-// backed by a store.Store: Has is read-only, HasBatch refreshes the
-// modification time of every chunk it finds, PutBatch leaves existing chunks
-// alone, DeleteOld removes a chunk only if it is old enough by the node's own
-// clock, and a corrupt chunk is detected by hashing. A conformance test runs
-// the same script against a real node and this one.
-//
-// Every call is a yield point: the scheduler decides when it takes effect.
-
 // DeletedCopy describes a chunk copy that DeleteOld removed.
 type DeletedCopy struct {
 	Hash store.Hash
 	Age  time.Duration // how old the copy was when it was deleted, by the node's clock
 }
 
+// SimNode is an in-memory chunk node. It follows the same rules as a real node
+// backed by a store.Store: Has is read-only, HasBatch refreshes the
+// modification time of every chunk it finds, PutBatch leaves existing chunks
+// alone, DeleteOld removes a chunk only if it is old enough by the node's own
+// clock and only under the current lease, and a corrupt chunk is detected by
+// hashing. A conformance test runs the same script against a real node and this
+// one.
+//
+// Every call is a yield point: the scheduler decides when it takes effect.
 type SimNode struct {
 	id    string
 	clock *Clock
@@ -61,6 +61,9 @@ type SimNode struct {
 	rng      *rand.Rand
 	mut      Mutant
 	down     bool
+
+	gcToken   uint64    // the current garbage collection session, 0 if none
+	gcExpires time.Time // by this node's clock
 
 	chunks map[store.Hash]*simChunk
 }
@@ -268,12 +271,37 @@ func (n *SimNode) List(after *store.Hash, limit int) ([]store.Hash, bool, error)
 	return out, more, nil
 }
 
+// BeginGC starts a garbage collection session. The node accepts DeleteOld only
+// with the newest token and only until the lease runs out, by its own clock.
+func (n *SimNode) BeginGC(lease time.Duration) (uint64, error) {
+	f, err := n.begin("BeginGC", "")
+	if err != nil {
+		return 0, err
+	}
+	n.gcToken = n.rng.Uint64() | 1
+	d := lease
+	if n.mut == MutLongLease {
+		d = 8 * lease // the planted bug: the node grants a lease far longer than asked
+	}
+	n.gcExpires = n.now().Add(d)
+	if lostReply(f) {
+		return 0, n.replyLost() // the node has a session that nobody knows the token of
+	}
+	return n.gcToken, nil
+}
+
 // DeleteOld removes each chunk only if it is at least minAge old by this
-// node's clock. The whole call is atomic: nothing else runs inside it.
-func (n *SimNode) DeleteOld(hashes []store.Hash, minAge time.Duration) ([]store.DeleteStatus, int64, error) {
+// node's clock, and only under the current lease. The whole call is atomic:
+// nothing else runs inside it.
+func (n *SimNode) DeleteOld(hashes []store.Hash, minAge time.Duration, token uint64) ([]store.DeleteStatus, int64, error) {
 	f, err := n.begin("DeleteOld", fmt.Sprintf("n=%d", len(hashes)))
 	if err != nil {
 		return nil, 0, err
+	}
+	if n.mut != MutNoLease {
+		if token == 0 || token != n.gcToken || !n.now().Before(n.gcExpires) {
+			return nil, 0, store.ErrLeaseExpired
+		}
 	}
 	limit := len(hashes)
 	if f == FaultPartial {

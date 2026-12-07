@@ -23,15 +23,10 @@ const (
 	minChunk = 2 << 10
 	avgChunk = 8 << 10
 	maxChunk = 64 << 10
-	// DefaultMaxBackup is how long a backup into a cluster may run before it
-	// refuses to publish its snapshot. It is half of the default 24h garbage
-	// collection grace period.
-	DefaultMaxBackup = 12 * time.Hour
 )
 
-// ErrRunTooLong means a backup ran for at least its MaxDuration, so it
-// refused to publish a snapshot. Nothing was published and nothing is lost:
-// chunks already stored are not rewritten when the backup is run again.
+// ErrRunTooLong means a backup ran for at least its MaxDuration, so it refused
+// to publish. It is an optional operator limit; safety does not depend on it.
 var ErrRunTooLong = errors.New("backup: run exceeded its time limit")
 
 func (r *Repo) now() time.Time {
@@ -52,28 +47,36 @@ func (r *Repo) newSuffix() (string, error) {
 	return hex.EncodeToString(rnd[:]), nil
 }
 
-// Repo is a backup repository: a chunk store plus a directory of snapshots.
+// Repo is a backup repository: a chunk store plus directories of snapshots
+// (published) and pending records (written, not yet published).
 type Repo struct {
-	root    string // absolute path of the repository
-	chunks  store.ChunkStore
-	snapDir string
+	root       string // absolute path of the repository
+	chunks     store.ChunkStore
+	snapDir    string
+	pendingDir string
 
 	// Progress, if set, is called about once a second during Backup, and once
 	// more with phase "syncing" before the final flush.
 	Progress func(phase string, st Stats)
 
-	// MaxDuration is how long Backup may run before it refuses to publish its
-	// snapshot. Garbage collection is only safe against a running backup if
-	// the grace period is at least twice this. Zero means no limit.
+	// MaxDuration is an optional limit: a backup that took at least this long
+	// before it started to publish refuses to publish. Zero means no limit.
+	// Safety does not depend on it.
 	MaxDuration time.Duration
 
 	// Now is the clock Backup uses. nil means the real clock.
 	Now func() time.Time
-	// BeforePublish, if set, is called after the duration check and just
-	// before the snapshot is published. The simulator uses it as a seam.
+	// BeforePending, AfterPending and BeforePublish, if set, are called at the
+	// three points where a backup could be paused for a long time: before its
+	// record is written, after it is written, and just before it is promoted.
+	// The simulator uses them as seams.
+	BeforePending func()
+	AfterPending  func()
 	BeforePublish func()
 	// NewSuffix, if set, supplies the random-looking suffix of snapshot IDs.
 	NewSuffix func() string
+
+	afterPendingRead func() // test seam inside LiveForGC
 }
 
 // Stats describes what one Backup call did.
@@ -87,7 +90,6 @@ type Stats struct {
 	CommitTime   time.Duration // time spent making new chunks durable
 }
 
-// OpenRepo opens (creating if needed) a repository in dir.
 // OpenRepo opens (creating if needed) a repository whose chunks are stored
 // in a local directory inside dir.
 func OpenRepo(dir string) (*Repo, error) {
@@ -99,12 +101,7 @@ func OpenRepo(dir string) (*Repo, error) {
 	if err != nil {
 		return nil, err
 	}
-	r, err := OpenRepoWithChunks(root, store.LocalChunks{S: local})
-	if err != nil {
-		return nil, err
-	}
-	r.MaxDuration = 0 // a local repository has no garbage collector, so no time limit applies
-	return r, nil
+	return OpenRepoWithChunks(root, store.LocalChunks{S: local})
 }
 
 // OpenRepoWithChunks opens a repository whose snapshots live in dir but whose
@@ -115,10 +112,13 @@ func OpenRepoWithChunks(dir string, cs store.ChunkStore) (*Repo, error) {
 		return nil, err
 	}
 	snapDir := filepath.Join(root, "snapshots")
-	if err := os.MkdirAll(snapDir, 0o755); err != nil {
-		return nil, err
+	pendingDir := filepath.Join(root, "pending")
+	for _, d := range []string{snapDir, pendingDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			return nil, err
+		}
 	}
-	return &Repo{root: root, chunks: cs, snapDir: snapDir, MaxDuration: DefaultMaxBackup}, nil
+	return &Repo{root: root, chunks: cs, snapDir: snapDir, pendingDir: pendingDir}, nil
 }
 
 // within reports whether child is parent itself or inside it.
@@ -129,13 +129,18 @@ func within(parent, child string) bool {
 
 // Backup stores every regular file under srcDir and returns the new snapshot ID.
 //
-// Order of operations (the crash-safety invariant):
-//  1. chunks are written to temp files,
-//  2. Commit makes every new chunk durable and visible,
-//  3. only then is the snapshot published.
+// Publishing is a protocol, not one write, because garbage collection runs at
+// the same time and either process can be paused for any length of time:
+//  1. every new chunk is written and made durable (Commit);
+//  2. the snapshot is written to pending/, a record that garbage collection
+//     treats as live, so from now on its chunks are not collected;
+//  3. Pin confirms that every chunk is still held by at least a write quorum
+//     of replicas and refreshes those copies; if one is gone, the backup stops;
+//  4. the record moves from pending/ to snapshots/ with one atomic rename,
+//     which fails if garbage collection expired the record in the meantime.
 //
-// A crash can leave orphan chunks or temp files, but never a snapshot that
-// points at missing data.
+// A failed backup publishes nothing, and nothing is lost: chunks that are
+// already stored are not written again when the backup is run again.
 func (r *Repo) Backup(srcDir string) (string, Stats, error) {
 	var st Stats
 	started := r.now()
@@ -157,7 +162,7 @@ func (r *Repo) Backup(srcDir string) (string, Stats, error) {
 	batch := r.chunks.NewBatch()
 	defer batch.Abort() // removes leftover temp files on early return; no-op after Commit
 
-	snap := &manifest.Snapshot{Version: manifest.Version, Created: r.now().UTC()}
+	snap := &manifest.Snapshot{Version: manifest.Version}
 	last := time.Now()
 	err = filepath.WalkDir(absSrc, func(p string, d fs.DirEntry, werr error) error {
 		if werr != nil {
@@ -201,27 +206,61 @@ func (r *Repo) Backup(srcDir string) (string, Stats, error) {
 	st.CommitTime = time.Since(start)
 	st.NewChunks, st.NewBytes = batch.Written() // final, exact counts
 
-	// Chunks this backup found already stored were touched when it checked
-	// them, and the new ones were written during the run. Garbage collection
-	// only deletes chunks at least one grace period old and stops itself after
-	// half of that, so a snapshot is safe to publish only if this run took
-	// less than half the grace period.
 	if r.MaxDuration > 0 {
 		if elapsed := r.now().Sub(started); elapsed >= r.MaxDuration {
-			return "", st, fmt.Errorf("%w: this run took %v, at least the allowed %v (half the garbage collection grace period), so chunks it relied on may have been collected; no snapshot was published. Run it again: data already stored is not rewritten",
+			return "", st, fmt.Errorf("%w: this run took %v, at least the allowed %v; no snapshot was published. Run it again: data already stored is not rewritten",
 				ErrRunTooLong, elapsed.Round(time.Millisecond), r.MaxDuration)
 		}
+	}
+
+	id, err := r.publish(snap)
+	if err != nil {
+		return "", st, err
+	}
+	return id, st, nil
+}
+
+// publish runs steps 2 to 4 of the protocol described at Backup.
+func (r *Repo) publish(snap *manifest.Snapshot) (string, error) {
+	if r.BeforePending != nil {
+		r.BeforePending()
+	}
+	snap.Created = r.now().UTC() // the pending record's age is counted from here
+	if err := r.assignID(snap); err != nil {
+		return "", err
+	}
+	path, err := r.writeRecord(r.pendingDir, snap)
+	promoted := false
+	defer func() {
+		if path != "" && !promoted {
+			_ = os.Remove(path) // an unpublished record must not linger
+		}
+	}()
+	if err != nil {
+		return "", err
+	}
+	if r.AfterPending != nil {
+		r.AfterPending()
+	}
+
+	if err := r.chunks.Pin(snapshotChunks(snap)); err != nil {
+		return "", fmt.Errorf("backup: a chunk this snapshot needs is not safely stored, so nothing was published: %w", err)
 	}
 	if r.BeforePublish != nil {
 		r.BeforePublish()
 	}
 
-	// Every chunk is durable by now, so it is safe to publish the snapshot.
-	id, err := r.saveSnapshot(snap)
-	if err != nil {
-		return "", st, err
+	renamed, err := r.promote(snap.ID)
+	if renamed {
+		promoted = true
 	}
-	return id, st, nil
+	if err != nil {
+		if renamed {
+			return "", fmt.Errorf("backup: snapshot %s was published, but syncing the directories failed: %w", snap.ID, err)
+		}
+		return "", err
+	}
+	return snap.ID, nil
 }
 
 func (r *Repo) backupFile(b store.BatchWriter, path, rel string, st *Stats) (manifest.File, error) {
@@ -257,40 +296,13 @@ func (r *Repo) backupFile(b store.BatchWriter, path, rel string, st *Stats) (man
 	return mf, nil
 }
 
-// saveSnapshot assigns an ID and atomically writes the snapshot file.
+// saveSnapshot assigns an ID and writes the snapshot straight into snapshots/.
+// Backup does not use it; it exists for tests.
 func (r *Repo) saveSnapshot(s *manifest.Snapshot) (string, error) {
-	suffix, err := r.newSuffix()
-	if err != nil {
+	if err := r.assignID(s); err != nil {
 		return "", err
 	}
-	s.ID = s.Created.UTC().Format("20060102T150405Z") + "-" + suffix
-
-	tmp, err := os.CreateTemp(r.snapDir, "*.tmpdedup")
-	if err != nil {
-		return "", err
-	}
-	tmpName := tmp.Name()
-	fail := func(err error) (string, error) {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return "", err
-	}
-	if err := s.Encode(tmp); err != nil {
-		return fail(err)
-	}
-	if err := tmp.Sync(); err != nil {
-		return fail(err)
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return "", err
-	}
-	final := filepath.Join(r.snapDir, s.ID+".json")
-	if err := os.Rename(tmpName, final); err != nil {
-		_ = os.Remove(tmpName)
-		return "", err
-	}
-	if err := syncDir(r.snapDir); err != nil {
+	if _, err := r.writeRecord(r.snapDir, s); err != nil {
 		return "", err
 	}
 	return s.ID, nil
@@ -319,7 +331,7 @@ func (r *Repo) LoadSnapshot(id string) (*manifest.Snapshot, error) {
 	return s, nil
 }
 
-// List returns the IDs of all snapshots, oldest first.
+// List returns the IDs of all published snapshots, oldest first.
 func (r *Repo) List() ([]string, error) {
 	entries, err := os.ReadDir(r.snapDir)
 	if err != nil {

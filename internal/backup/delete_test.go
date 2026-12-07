@@ -83,7 +83,7 @@ func TestMaxDurationDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if clustered.MaxDuration != DefaultMaxBackup {
-		t.Fatalf("got %v, want %v", clustered.MaxDuration, DefaultMaxBackup)
+	if clustered.MaxDuration != 0 {
+		t.Fatalf("safety no longer depends on a backup time limit, so there is none by default; got %v", clustered.MaxDuration)
 	}
 }

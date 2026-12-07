@@ -94,6 +94,8 @@ func (w *World) restoreCompare(repo *backup.Repo, id string) restoreOutcome {
 
 // finalChecks heals the cluster, collects garbage, and then checks that
 // everything that should exist does, and nothing else does.
+// finalChecks heals the cluster, collects garbage, and then checks that
+// everything that should exist does, and nothing else does.
 func (w *World) finalChecks() error {
 	w.trace.Addf("final: converge")
 
@@ -110,6 +112,15 @@ func (w *World) finalChecks() error {
 		return w.violation("S6", "the repository lists snapshots %v but the model expects %v", got, want)
 	}
 
+	// S7: no backup is running any more, so none may have left a pending record.
+	pend, err := w.repo.PendingIDs()
+	if err != nil {
+		return w.violation("harness", "listing pending records: %v", err)
+	}
+	if len(pend) != 0 {
+		return w.violation("S7", "pending records %v were left behind although no backup is running", pend)
+	}
+
 	// Let everything become old enough to collect, repair, and collect.
 	w.clock.Advance(3 * w.cfg.Grace)
 	hs, err := w.repo.ChunkHashes()
@@ -120,11 +131,16 @@ func (w *World) finalChecks() error {
 	if rep.Problems() {
 		return w.violation("S5", "scrub with repair left problems: %+v", rep)
 	}
-	if err := w.markReferenced(); err != nil {
-		return w.violation("harness", "reading the snapshots before the final collection: %s", w.errStr(err))
+	live := func() ([]store.Hash, error) {
+		if err := w.markReferenced(); err != nil {
+			return nil, err
+		}
+		out, expired, err := w.repo.LiveForGC(w.clock.Now(), w.ttl)
+		w.stats.PendingExpired += expired
+		return out, err
 	}
-	grep, err := w.cl.GC(w.repo.ChunkHashes, cluster.GCOptions{
-		Grace: w.cfg.Grace, Delete: true, Force: true, Now: w.clock.Now,
+	grep, err := w.cl.GC(live, cluster.GCOptions{
+		Grace: w.cfg.Grace, Lease: w.cfg.lease(), Delete: true, Force: true, Now: w.clock.Now,
 	})
 	w.gcMark = nil
 	if w.failure != nil {
@@ -139,13 +155,13 @@ func (w *World) finalChecks() error {
 	w.trace.Addf("final: gc deleted=%d garbage=%d", grep.Deleted, grep.Garbage)
 
 	// S4: no leaks. Every chunk still stored is referenced by some snapshot.
-	live := make(map[store.Hash]bool, len(hs))
+	liveSet := make(map[store.Hash]bool, len(hs))
 	for _, h := range hs {
-		live[h] = true
+		liveSet[h] = true
 	}
 	for _, n := range w.nodes {
 		for _, h := range n.Hashes() {
-			if !live[h] {
+			if !liveSet[h] {
 				return w.violation("S4", "%s still holds chunk %x that no snapshot references, after a full collection", n.id, h[:8])
 			}
 		}

@@ -80,6 +80,11 @@ func TestSimSeeds(t *testing.T) {
 	}
 	t.Logf("%d seeds, %d steps: %+v", n, steps, total)
 
+	if total.BackupsPinFailed != 0 || total.BackupsExpired != 0 {
+		t.Fatalf("without faults, jumps or pauses no backup should fail its confirm or promote step, got %d and %d",
+			total.BackupsPinFailed, total.BackupsExpired)
+	}
+
 	// A simulator that does nothing would also report no violations, so check
 	// that the runs really exercised the system.
 	if n >= 50 {
@@ -194,19 +199,21 @@ func TestSimNodeConformsToRealNode(t *testing.T) {
 				if err := os.WriteFile(p, raw, 0o644); err != nil {
 					t.Fatal(err)
 				}
-			})
+			},
+			time.Sleep)
 	})
 	t.Run("sim", func(t *testing.T) {
 		clock := NewClock(time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC))
 		n := NewSimNode("n", clock, 90*time.Minute) // a skewed clock must not matter
 		runNodeContract(t, n,
 			func(h store.Hash, d time.Duration) { n.Age(h, d) },
-			func(h store.Hash) { n.Corrupt(h) })
+			func(h store.Hash) { n.Corrupt(h) },
+			clock.Advance)
 	})
 }
 
 // runNodeContract is the script both implementations must pass.
-func runNodeContract(t *testing.T, n cluster.Node, age func(store.Hash, time.Duration), corrupt func(store.Hash)) {
+func runNodeContract(t *testing.T, n cluster.Node, age func(store.Hash, time.Duration), corrupt func(store.Hash), wait func(time.Duration)) {
 	t.Helper()
 	rng := rand.New(rand.NewSource(7))
 	const count = 40
@@ -334,6 +341,11 @@ func runNodeContract(t *testing.T, n cluster.Node, age func(store.Hash, time.Dur
 		t.Fatalf("Get after re-storing: %v", err)
 	}
 
+	tok, err := n.BeginGC(time.Hour)
+	if err != nil || tok == 0 {
+		t.Fatalf("BeginGC: token=%d err=%v", tok, err)
+	}
+
 	// Ages. Chunks 10-19 become old. Chunks 20-29 become old and are then
 	// refreshed by HasBatch. Everything else is fresh.
 	for i := 10; i < 30; i++ {
@@ -342,7 +354,7 @@ func runNodeContract(t *testing.T, n cluster.Node, age func(store.Hash, time.Dur
 	if got, err := n.HasBatch(hs[20:30]); err != nil || len(got) != 10 {
 		t.Fatalf("HasBatch: %v %v", got, err)
 	}
-	statuses, freed, err := n.DeleteOld(query, time.Hour)
+	statuses, freed, err := n.DeleteOld(query, time.Hour, tok)
 	if err != nil || len(statuses) != len(query) {
 		t.Fatalf("DeleteOld: %v err=%v", statuses, err)
 	}
@@ -378,8 +390,35 @@ func runNodeContract(t *testing.T, n cluster.Node, age func(store.Hash, time.Dur
 	if err := n.PutBatch([]cluster.Chunk{chunks[35]}); err != nil {
 		t.Fatal(err)
 	}
-	if st, _, err := n.DeleteOld([]store.Hash{hs[35]}, time.Hour); err != nil || st[0] != store.DeleteDeleted {
+	if st, _, err := n.DeleteOld([]store.Hash{hs[35]}, time.Hour, tok); err != nil || st[0] != store.DeleteDeleted {
 		t.Fatalf("a chunk re-stored by PutBatch should still be old: %v %v", st, err)
+	}
+
+	// Leases. DeleteOld needs the token of the newest BeginGC, and only until it expires.
+	if _, _, err := n.DeleteOld([]store.Hash{hs[36]}, 0, 0); !errors.Is(err, store.ErrLeaseExpired) {
+		t.Fatalf("DeleteOld without a token: %v, want ErrLeaseExpired", err)
+	}
+	t1, err := n.BeginGC(time.Hour)
+	if err != nil || t1 == 0 {
+		t.Fatalf("BeginGC: %d %v", t1, err)
+	}
+	t2, err := n.BeginGC(time.Hour)
+	if err != nil || t2 == 0 || t2 == t1 {
+		t.Fatalf("a second BeginGC must give a new token: %d %d %v", t1, t2, err)
+	}
+	if _, _, err := n.DeleteOld([]store.Hash{hs[36]}, time.Hour, t1); !errors.Is(err, store.ErrLeaseExpired) {
+		t.Fatalf("a replaced token: %v, want ErrLeaseExpired", err)
+	}
+	if st, _, err := n.DeleteOld([]store.Hash{hs[36]}, time.Hour, t2); err != nil || st[0] != store.DeleteTooYoung {
+		t.Fatalf("the current token on a fresh chunk: %v %v, want too young", st, err)
+	}
+	t3, err := n.BeginGC(200 * time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wait(600 * time.Millisecond)
+	if _, _, err := n.DeleteOld([]store.Hash{hs[36]}, time.Hour, t3); !errors.Is(err, store.ErrLeaseExpired) {
+		t.Fatalf("after the lease ran out: %v, want ErrLeaseExpired", err)
 	}
 }
 

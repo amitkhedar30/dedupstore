@@ -25,11 +25,16 @@ type Config struct {
 	Replicas int
 	Quorum   int
 
-	// Grace is the garbage collection grace period; GC stops sweeping after
-	// half of it.
+	// Grace is the garbage collection grace period.
 	Grace time.Duration
-	// MaxBackup is how long a backup may run before it refuses to publish.
-	// Zero means Grace/2, the command line's rule at its limit.
+	// Lease is how long each node lets a garbage collection run delete. Zero
+	// means Grace/2. It must be shorter than Grace.
+	Lease time.Duration
+	// PendingTTL is how old a pending record may get before garbage collection
+	// expires it. Zero means each run picks 1, 2 or 4 grace periods from its seed.
+	PendingTTL time.Duration
+	// MaxBackup is the optional old-style limit on a backup's duration. Zero
+	// means no limit, which is the default: safety does not depend on it.
 	MaxBackup time.Duration
 	// TickMax: the clock advances by 1ms up to TickMax before every step.
 	TickMax time.Duration
@@ -41,23 +46,24 @@ type Config struct {
 	ClientOps   int
 	OperatorOps int
 
-	Jumps     bool   // the clock sometimes jumps by up to a few grace periods
-	Faults    bool   // crashes, lost calls, disk loss, corruption, unreadable snapshots
-	Pauses    bool   // an actor is sometimes starved for a while (scheduling only)
-	Stalls    bool   // processes are paused at the worst moments, with time passing
+	Jumps  bool // the clock sometimes jumps by up to a few grace periods
+	Faults bool // crashes, lost calls, disk loss, corruption, unreadable snapshots
+	Pauses bool // an actor is sometimes starved for a while (scheduling only)
+	Stalls bool // processes are paused at the worst moments, with time passing
+
 	StallKind string // "", "backup" or "gc": limits Stalls to one kind
 
 	Mutant Mutant
 }
 
-func (c Config) maxBackup() time.Duration {
-	if c.MaxBackup > 0 {
-		return c.MaxBackup
+func (c Config) lease() time.Duration {
+	if c.Lease > 0 {
+		return c.Lease
 	}
 	return c.Grace / 2
 }
 
-// DefaultConfig is the configuration of part 1: no faults.
+// DefaultConfig is the configuration without faults.
 func DefaultConfig() Config {
 	return Config{
 		Nodes: 5, Replicas: 3, Quorum: 2,
@@ -70,29 +76,29 @@ func DefaultConfig() Config {
 	}
 }
 
-// ChaosConfig adds clock jumps, every fault, and scheduling pauses. A backup may
-// run for a quarter of the grace period, which leaves slack under GC's deadline.
+// ChaosConfig adds clock jumps, every fault, and scheduling pauses. Clock jumps
+// can land anywhere, including between a process's last time check and the
+// action that depends on it.
 func ChaosConfig() Config {
 	c := DefaultConfig()
 	c.Grace = 4 * time.Second
-	c.MaxBackup = c.Grace / 4
 	c.Jumps, c.Faults, c.Pauses = true, true, true
 	return c
 }
 
-// StallConfig also pauses processes at the worst moments: just before a
-// snapshot is published, and after GC's deadline check.
+// StallConfig also pauses processes at the worst moments, with time passing:
+// a backup before its record, after its record, and just before it publishes,
+// and the garbage collector after its last check, with its own clock frozen.
 func StallConfig() Config {
 	c := ChaosConfig()
 	c.Stalls = true
 	return c
 }
 
-// TightConfig is ChaosConfig with the backup limit at half the grace period,
-// the command line's rule at its limit, which leaves no slack.
+// TightConfig is ChaosConfig with a lease at nine tenths of the grace period.
 func TightConfig() Config {
 	c := ChaosConfig()
-	c.MaxBackup = c.Grace / 2
+	c.Lease = c.Grace * 9 / 10
 	return c
 }
 
@@ -105,8 +111,6 @@ func ConfigByName(name string) (Config, error) {
 		return ChaosConfig(), nil
 	case "stalls":
 		return StallConfig(), nil
-	case "tight":
-		return TightConfig(), nil
 	case "stall-backup":
 		c := StallConfig()
 		c.StallKind = "backup"
@@ -115,8 +119,10 @@ func ConfigByName(name string) (Config, error) {
 		c := StallConfig()
 		c.StallKind = "gc"
 		return c, nil
+	case "tight":
+		return TightConfig(), nil
 	}
-	return Config{}, fmt.Errorf("unknown config %q (want default, chaos, stalls or tight)", name)
+	return Config{}, fmt.Errorf("unknown config %q (want default, chaos, stalls, stall-backup, stall-gc or tight)", name)
 }
 
 // Options controls what a run records.
@@ -127,16 +133,19 @@ type Options struct {
 // Stats counts what a run did, so tests can check that it exercised something.
 type Stats struct {
 	Backups                   int
-	BackupsTooSlow            int
+	BackupsTooSlow            int // refused by the optional duration limit
+	BackupsPinFailed          int // stopped because a chunk was no longer safely stored
+	BackupsExpired            int // could not publish because GC expired the pending record
 	BackupsFailed             int // failed after a fault hit one of their calls
 	Restores                  int
 	RestoresAfterDelete       int // failed because the snapshot had been deleted
 	RestoresFailedUnderFaults int
 	Deleted                   int
 	GCRuns                    int
-	GCTooSlow                 int
+	GCTooSlow                 int // stopped because the lease ran out
 	GCGarbage                 int // unreferenced chunk copies GC found (counted once per run)
 	GCDeleted                 int // chunk copies GC deleted during the run
+	PendingExpired            int // pending records GC expired
 	ReadFaults                int // GC runs whose snapshot store was made unreadable
 	Scrubs                    int
 
@@ -153,6 +162,8 @@ type Stats struct {
 func (s *Stats) Add(o Stats) {
 	s.Backups += o.Backups
 	s.BackupsTooSlow += o.BackupsTooSlow
+	s.BackupsPinFailed += o.BackupsPinFailed
+	s.BackupsExpired += o.BackupsExpired
 	s.BackupsFailed += o.BackupsFailed
 	s.Restores += o.Restores
 	s.RestoresAfterDelete += o.RestoresAfterDelete
@@ -162,6 +173,7 @@ func (s *Stats) Add(o Stats) {
 	s.GCTooSlow += o.GCTooSlow
 	s.GCGarbage += o.GCGarbage
 	s.GCDeleted += o.GCDeleted
+	s.PendingExpired += o.PendingExpired
 	s.ReadFaults += o.ReadFaults
 	s.Scrubs += o.Scrubs
 	s.Faults += o.Faults
@@ -202,6 +214,7 @@ type World struct {
 	seed int64
 	tmp  string
 	t0   time.Time
+	ttl  time.Duration // how old a pending record may get before GC expires it
 
 	clock    *Clock
 	trace    *Trace
@@ -218,8 +231,6 @@ type World struct {
 	pool     [][]byte
 	setupErr error
 
-	suffix map[string]*int // snapshot-ID counters, per repository handle
-
 	// The model: what ought to be true.
 	published []string // snapshot IDs, in the order clients saw them published
 	deleted   map[string]bool
@@ -229,6 +240,7 @@ type World struct {
 	snapChunks map[string][]store.Hash
 	lastIDs    string
 	copyLoss   bool
+	gcMark     map[store.Hash]string // chunks referenced when the running GC read its live set
 
 	// The environment.
 	quiet       bool           // no faults, jumps or stalls (the final checks)
@@ -241,8 +253,6 @@ type World struct {
 
 	failure error
 	stats   Stats
-
-	gcMark map[store.Hash]string // chunks referenced when the running GC began (for I1)
 }
 
 // stream returns a random stream that depends only on the seed and the name,
@@ -266,7 +276,6 @@ func newWorld(seed int64, cfg Config, opt Options) (*World, error) {
 		tmp:         tmp,
 		t0:          time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC),
 		nodeByID:    make(map[string]*SimNode),
-		suffix:      make(map[string]*int),
 		deleted:     make(map[string]bool),
 		expected:    make(map[string]tree),
 		snapChunks:  make(map[string][]store.Hash),
@@ -280,6 +289,11 @@ func newWorld(seed int64, cfg Config, opt Options) (*World, error) {
 	w.tickRng = w.stream("tick")
 	w.envRng = w.stream("env")
 	w.faultRng = w.stream("faults")
+	if cfg.PendingTTL > 0 {
+		w.ttl = cfg.PendingTTL
+	} else {
+		w.ttl = time.Duration([]int{1, 2, 4}[w.stream("ttl").Intn(3)]) * cfg.Grace
+	}
 
 	skewRng := w.stream("skew")
 	var nodes []cluster.Node
@@ -327,27 +341,31 @@ func newWorld(seed int64, cfg Config, opt Options) (*World, error) {
 
 func (w *World) close() { _ = os.RemoveAll(w.tmp) }
 
-// newRepo opens a handle on the shared repository. Each handle numbers its own
-// snapshots, so the harness can tell exactly which handle published what.
+// newRepo opens a handle on the shared repository, as one process would.
 func (w *World) newRepo(tag string) *backup.Repo {
-	r, err := backup.OpenRepoWithChunks(w.repoDir, w.cl)
+	var cs store.ChunkStore = w.cl
+	if w.cfg.Mutant == MutNoPin {
+		cs = noPinStore{ChunkStore: w.cl}
+	}
+	r, err := backup.OpenRepoWithChunks(w.repoDir, cs)
 	if err != nil {
 		if w.setupErr == nil {
 			w.setupErr = err
 		}
 		return nil
 	}
-	calls := new(int)
-	w.suffix[tag] = calls
-	r.MaxDuration = w.cfg.maxBackup()
+	calls := 0
+	r.MaxDuration = w.cfg.MaxBackup
 	r.Now = w.clock.Now
 	r.NewSuffix = func() string {
-		*calls++
-		return fmt.Sprintf("%s-%04d", tag, *calls)
+		calls++
+		return fmt.Sprintf("%s-%04d", tag, calls)
 	}
 	if w.cfg.Stalls && w.cfg.StallKind != "gc" {
-		// Lets the simulator pause a backup between its duration check and the
-		// moment the snapshot is published.
+		// Seams: the simulator can pause a backup at each of these points and let
+		// a lot of time pass.
+		r.BeforePending = func() { w.sched.Yield(tag + ".before-pending") }
+		r.AfterPending = func() { w.sched.Yield(tag + ".after-pending") }
 		r.BeforePublish = func() { w.sched.Yield(tag + ".publish") }
 	}
 	return r
@@ -452,27 +470,15 @@ func (w *World) decideFault(n *SimNode, op string) Fault {
 	return FaultNone
 }
 
-// gcRequestPending reports whether some actor is between GC's deadline check
-// and the node call that deletes chunks.
-func (w *World) gcRequestPending() bool {
-	for _, x := range w.sched.actors {
-		if x.started && !x.done && strings.Contains(x.pending, ".DeleteOld") {
-			return true
-		}
-	}
-	return false
-}
-
 // environment runs before every step.
 func (w *World) environment() {
 	r := w.envRng
 	if w.cfg.Jumps {
 		jump := r.Float64() < 0.01
 		size := w.cfg.Grace/4 + time.Duration(r.Int63n(int64(w.cfg.Grace*9/4)))
-		// Outside the stall experiment, time never jumps while a GC request is
-		// between its deadline check and the node call: the design assumes that
-		// gap is short. The stall experiment breaks the assumption on purpose.
-		if jump && !w.gcRequestPending() {
+		// A jump can land anywhere: the protocol must not rely on any gap between
+		// a process's time check and the action that depends on it being short.
+		if jump {
 			w.clock.Advance(size)
 			w.stats.Jumps++
 			w.trace.Addf("env: the clock jumps %dms", size.Milliseconds())
@@ -501,6 +507,7 @@ func (w *World) crashes(r *rand.Rand) {
 	} else if len(down) > 0 && r.Float64() < 0.06 {
 		n := down[r.Intn(len(down))]
 		n.down = false
+		n.gcToken = 0 // a restarted node has lost its garbage collection session
 		w.trace.Addf("env: %s restarts", n.id)
 	}
 }
@@ -528,6 +535,12 @@ func (w *World) damage(r *rand.Rand) {
 			w.trace.Addf("env: %s loses its disk", n.id)
 		}
 	}
+}
+
+func isBackupSeam(desc string) bool {
+	return strings.HasSuffix(desc, ".before-pending") ||
+		strings.HasSuffix(desc, ".after-pending") ||
+		strings.HasSuffix(desc, ".publish")
 }
 
 // pick chooses the next actor. With pauses or stalls enabled it sometimes
@@ -565,20 +578,20 @@ func (w *World) pick(ready []*Actor, rng *rand.Rand) *Actor {
 func (w *World) maybeStall(a *Actor) bool {
 	r := w.envRng
 	if w.cfg.Stalls {
-		if w.cfg.StallKind != "gc" && strings.HasSuffix(a.pending, ".publish") && r.Float64() < 0.5 {
-			// A backup is paused just after its duration check, and a lot of time
-			// passes before it publishes.
+		if w.cfg.StallKind != "gc" && isBackupSeam(a.pending) && r.Float64() < 0.5 {
+			// A backup is paused at one of its seams, and a lot of time passes
+			// before it goes on.
 			d := w.cfg.Grace + time.Duration(r.Int63n(int64(2*w.cfg.Grace)))
 			w.clock.Advance(d)
 			w.starved, w.starveLeft = a, 20+r.Intn(50)
 			w.stats.Stalls++
-			w.trace.Addf("env: %s is paused just before it publishes, and %dms pass", a.Name, d.Milliseconds())
+			w.trace.Addf("env: %s is paused at %q, and %dms pass", a.Name, a.pending, d.Milliseconds())
 			return true
 		}
 		if w.cfg.StallKind != "backup" && a.Name == "operator" && strings.Contains(a.pending, ".DeleteOld") && !w.gcStalled && r.Float64() < 0.5 {
-			// The GC process passed its deadline checks and is then paused. Its own
+			// The GC process passed its deadline check and is then paused. Its own
 			// clock view stays frozen, as if all its parallel sweeps had checked
-			// before the pause; time passes for everyone else.
+			// before the pause; time passes for everyone else, including the nodes.
 			t := w.clock.Now()
 			w.gcFrozen = &t
 			w.gcStalled = true

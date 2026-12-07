@@ -19,6 +19,7 @@ func runSimulate(args []string) error {
 	var single int64
 	hasSingle, trace, keepGoing := false, false, false
 	cfgName, mutName := "chaos", ""
+	cfgSet := false
 
 	value := func(i *int) (string, error) {
 		if *i+1 >= len(args) {
@@ -65,6 +66,7 @@ func runSimulate(args []string) error {
 				return err
 			}
 			cfgName = v
+			cfgSet = true
 		case "--mutant":
 			v, err := value(&i)
 			if err != nil {
@@ -80,17 +82,22 @@ func runSimulate(args []string) error {
 		}
 	}
 
-	cfg, err := sim.ConfigByName(cfgName)
-	if err != nil {
-		return err
-	}
+	var mut sim.Mutant
 	if mutName != "" {
 		m, err := sim.ParseMutant(mutName)
 		if err != nil {
 			return err
 		}
-		cfg.Mutant = m
+		mut = m
+		if !cfgSet {
+			cfgName = m.ConfigName() // a planted bug in the stall protection needs the stall configuration
+		}
 	}
+	cfg, err := sim.ConfigByName(cfgName)
+	if err != nil {
+		return err
+	}
+	cfg.Mutant = mut
 
 	if hasSingle {
 		res := sim.Run(single, cfg, sim.Options{KeepTrace: trace})

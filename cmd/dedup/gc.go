@@ -9,16 +9,18 @@ import (
 
 	"github.com/amitkhedar30/dedupstore/internal/backup"
 	"github.com/amitkhedar30/dedupstore/internal/cluster"
+	"github.com/amitkhedar30/dedupstore/internal/store"
 )
 
 const defaultGrace = 24 * time.Hour
 
-// maxBackupFromEnv returns how long a backup may run before it refuses to
-// publish. Backups and gc must agree on it, so both read DEDUP_MAX_BACKUP.
+// maxBackupFromEnv returns the optional limit on how long a backup may run
+// before it refuses to publish. Safety does not depend on it, so the default
+// is no limit.
 func maxBackupFromEnv() (time.Duration, error) {
 	v := os.Getenv("DEDUP_MAX_BACKUP")
 	if v == "" {
-		return backup.DefaultMaxBackup, nil
+		return 0, nil
 	}
 	d, err := time.ParseDuration(v)
 	if err != nil || d <= 0 {
@@ -45,10 +47,14 @@ func runDeleteSnapshot(args []string) error {
 	return nil
 }
 
-// runGC implements: dedup gc <repo> <nodes> [--grace 24h] [--delete] [--force]
-// Without --delete it only reports.
+// runGC implements:
+//
+//	dedup gc <repo> <nodes> [--grace 24h] [--lease 12h] [--pending-ttl 24h] [--delete] [--force]
+//
+// Without --delete it only reports, takes no lease and expires nothing.
 func runGC(args []string) error {
 	grace := defaultGrace
+	var lease, pendingTTL time.Duration
 	del, force := false, false
 	var pos []string
 	for i := 0; i < len(args); i++ {
@@ -57,31 +63,38 @@ func runGC(args []string) error {
 			del = true
 		case "--force":
 			force = true
-		case "--grace":
+		case "--grace", "--lease", "--pending-ttl":
 			if i+1 >= len(args) {
-				return fmt.Errorf("--grace needs a duration such as 24h")
+				return fmt.Errorf("%s needs a duration such as 24h", a)
 			}
 			i++
 			d, err := time.ParseDuration(args[i])
 			if err != nil || d <= 0 {
-				return fmt.Errorf("bad --grace %q: want a positive duration such as 24h", args[i])
+				return fmt.Errorf("bad %s %q: want a positive duration such as 24h", a, args[i])
 			}
-			grace = d
+			switch a {
+			case "--grace":
+				grace = d
+			case "--lease":
+				lease = d
+			default:
+				pendingTTL = d
+			}
 		default:
 			pos = append(pos, a)
 		}
 	}
 	if len(pos) != 2 {
-		return fmt.Errorf("usage: dedup gc <repo> <nodes> [--grace 24h] [--delete] [--force]")
+		return fmt.Errorf("usage: dedup gc <repo> <nodes> [--grace 24h] [--lease 12h] [--pending-ttl 24h] [--delete] [--force]")
 	}
-
-	maxBackup, err := maxBackupFromEnv()
-	if err != nil {
-		return err
+	if lease == 0 {
+		lease = grace / 2
 	}
-	if grace < 2*maxBackup {
-		return fmt.Errorf("--grace %v is shorter than twice the maximum backup duration (%v). Backups refuse to publish after running that long, and gc is only safe if its grace period is at least double that. Set DEDUP_MAX_BACKUP, for backups and for gc, to half the grace period you want",
-			grace, maxBackup)
+	if pendingTTL == 0 {
+		pendingTTL = grace
+	}
+	if lease >= grace {
+		return fmt.Errorf("--lease %v must be shorter than --grace %v: a chunk refreshed during the lease must still be too young to delete", lease, grace)
 	}
 
 	nodes, closeNodes, err := cluster.DialNodes(pos[1])
@@ -98,21 +111,35 @@ func runGC(args []string) error {
 		return err
 	}
 
+	ttl := pendingTTL
+	if !del {
+		ttl = 0 // a dry run changes nothing
+	}
+	expired := 0
+	live := func() ([]store.Hash, error) {
+		hs, n, err := repo.LiveForGC(time.Now(), ttl)
+		expired = n
+		return hs, err
+	}
+
 	start := time.Now()
-	rep, gcErr := cl.GC(repo.ChunkHashes, cluster.GCOptions{Grace: grace, Delete: del, Force: force})
+	rep, gcErr := cl.GC(live, cluster.GCOptions{Grace: grace, Lease: lease, Delete: del, Force: force})
 	if gcErr != nil && !errors.Is(gcErr, cluster.ErrGCTooSlow) {
 		return gcErr
 	}
 
-	mode := "dry run (nothing was deleted)"
+	mode := "dry run (nothing was deleted or expired)"
 	if del {
 		mode = "delete"
 	}
 	fmt.Printf("mode:             %s\n", mode)
-	fmt.Printf("grace period:     %s (the sweep must finish within %s)\n", grace, grace/2)
-	fmt.Printf("live chunks:      %d (referenced by snapshots)\n", rep.LiveChunks)
+	fmt.Printf("grace period:     %s\n", grace)
+	fmt.Printf("lease per node:   %s (each node stops accepting deletions then, by its own clock)\n", lease)
+	fmt.Printf("pending expiry:   %s\n", pendingTTL)
+	fmt.Printf("live chunks:      %d (referenced by snapshots or pending records)\n", rep.LiveChunks)
+	fmt.Printf("pending expired:  %d records\n", expired)
 	fmt.Printf("copies scanned:   %d\n", rep.Scanned)
-	fmt.Printf("garbage copies:   %d (not referenced by any snapshot)\n", rep.Garbage)
+	fmt.Printf("garbage copies:   %d (not referenced by anything)\n", rep.Garbage)
 	fmt.Printf("deleted:          %d (%s freed)\n", rep.Deleted, human(rep.FreedBytes))
 	fmt.Printf("kept, too young:  %d\n", rep.TooYoung)
 	fmt.Printf("already gone:     %d\n", rep.Gone)

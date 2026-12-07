@@ -3,6 +3,7 @@ package sim
 import (
 	"errors"
 	"path/filepath"
+	"strings"
 
 	"github.com/amitkhedar30/dedupstore/internal/backup"
 	"github.com/amitkhedar30/dedupstore/internal/cluster"
@@ -67,38 +68,65 @@ func (w *World) backup(a *Actor, repo *backup.Repo, tag, src string, files tree,
 		w.failf("harness", "writing the source tree: %v", err)
 	}
 	want := cloneTree(files) // what this snapshot must contain
-	before := *w.suffix[tag]
 	faultsBefore := w.actorFaults[a.Name]
 	w.trace.Addf("%s: backup (%s) files=%d", a.Name, desc, len(files))
 
 	id, st, err := repo.Backup(src)
-
-	// The handle numbers a snapshot only when it publishes one.
-	published := *w.suffix[tag] - before
 	hit := w.actorFaults[a.Name] != faultsBefore
+
 	switch {
 	case err == nil:
-		if published != 1 {
-			w.failf("S3", "a successful backup published %d snapshots, want exactly 1", published)
-		}
 		w.published = append(w.published, id)
 		w.expected[id] = want
 		w.stats.Backups++
 		w.trace.Addf("%s: backup published %s chunks=%d new=%d", a.Name, id, st.Chunks, st.NewChunks)
 	case errors.Is(err, backup.ErrRunTooLong):
-		if published != 0 {
-			w.failf("S3", "a refused backup published %d snapshots, want 0", published)
-		}
 		w.stats.BackupsTooSlow++
 		w.trace.Addf("%s: backup refused, it ran too long", a.Name)
+	case errors.Is(err, backup.ErrPendingExpired):
+		w.stats.BackupsExpired++
+		w.trace.Addf("%s: backup could not publish, GC expired its pending record", a.Name)
+	case errors.Is(err, store.ErrChunkLost):
+		w.stats.BackupsPinFailed++
+		w.trace.Addf("%s: backup stopped, a chunk it needs is no longer safely stored: %s", a.Name, w.errStr(err))
 	case hit:
-		if published != 0 {
-			w.failf("S3", "a failed backup published %d snapshots, want 0", published)
-		}
 		w.stats.BackupsFailed++
 		w.trace.Addf("%s: backup failed after a fault, which is allowed: %s", a.Name, w.errStr(err))
 	default:
 		w.failf("S3", "backup failed although none of its calls met a fault: %s", w.errStr(err))
+	}
+	w.checkAftermath(tag, id)
+}
+
+// checkAftermath is invariant S3: after any backup returns, it left no pending
+// record behind, a successful one is published, and a failed one published
+// nothing.
+func (w *World) checkAftermath(tag, id string) {
+	marker := "-" + tag + "-"
+	pend, err := w.repo.PendingIDs()
+	if err != nil {
+		w.failf("harness", "listing pending records: %s", w.errStr(err))
+	}
+	for _, p := range pend {
+		if strings.Contains(p, marker) {
+			w.failf("S3", "the backup by %s returned but left its pending record %s behind", tag, p)
+		}
+	}
+	ids, err := w.repo.List()
+	if err != nil {
+		w.failf("harness", "listing snapshots: %s", w.errStr(err))
+	}
+	found := false
+	for _, p := range ids {
+		if p == id {
+			found = true
+		}
+		if _, known := w.expected[p]; !known && strings.Contains(p, marker) {
+			w.failf("S3", "snapshot %s by %s is published although its backup reported failure", p, tag)
+		}
+	}
+	if id != "" && !found {
+		w.failf("S3", "backup by %s reported snapshot %s, but it is not published", tag, id)
 	}
 }
 
@@ -139,32 +167,49 @@ func (w *World) deleteSnapshot(a *Actor, repo *backup.Repo, id string) {
 
 func (w *World) gc(a *Actor, repo *backup.Repo, del bool) {
 	w.trace.Addf("%s: gc start delete=%v", a.Name, del)
-	if err := w.markReferenced(); err != nil {
-		w.failf("harness", "reading the snapshots at the start of GC: %s", w.errStr(err))
-	}
-	defer func() { w.gcMark = nil }()
 	faultsBefore := w.actorFaults[a.Name]
 
-	load := repo.ChunkHashes
 	readFault := w.cfg.Faults && !w.quiet && w.faultRng.Float64() < 0.05
 	if readFault {
 		w.stats.ReadFaults++
 		w.trace.Addf("%s: the snapshot store becomes unreadable for this run", a.Name)
-		load = func() ([]store.Hash, error) {
+	}
+	ttl := w.ttl
+	if !del {
+		ttl = 0 // a dry run changes nothing, so it expires nothing
+	}
+	live := func() ([]store.Hash, error) {
+		if readFault {
 			if w.cfg.Mutant == MutEmptyOnLoadError {
 				return nil, nil // the planted bug: unreadable counts as "references nothing"
 			}
 			return nil, errReadFault
 		}
+		// The harness records what is referenced at the very moment GC reads it.
+		// No other actor can run in between, so this is exactly GC's live set.
+		if err := w.markReferenced(); err != nil {
+			w.failf("harness", "reading the snapshots at the start of GC: %s", w.errStr(err))
+		}
+		if w.cfg.Mutant == MutPendingIgnored {
+			return repo.ChunkHashes() // the planted bug: pending records do not count
+		}
+		hs, expired, err := repo.LiveForGC(w.gcNow(), ttl)
+		w.stats.PendingExpired += expired
+		if expired > 0 {
+			w.trace.Addf("%s: gc expired %d pending records", a.Name, expired)
+		}
+		return hs, err
 	}
 
-	rep, err := w.cl.GC(load, cluster.GCOptions{
+	rep, err := w.cl.GC(live, cluster.GCOptions{
 		Grace:  w.cfg.Grace,
+		Lease:  w.cfg.lease(),
 		Delete: del,
 		Force:  true, // the empty-live-set guard is a command-line safety, tested elsewhere
 		Now:    w.gcNow,
 	})
 	w.gcFrozen, w.gcStalled = nil, false
+	w.gcMark = nil
 	hit := w.actorFaults[a.Name] != faultsBefore
 
 	switch {

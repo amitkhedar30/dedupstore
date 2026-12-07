@@ -45,10 +45,16 @@ type Node interface {
 	// List returns up to limit chunk hashes in hash order, strictly after
 	// `after` (from the start if nil), and whether more remain.
 	List(after *store.Hash, limit int) ([]store.Hash, bool, error)
+	// BeginGC starts a garbage collection session on the node and returns its
+	// token. The node accepts DeleteOld only with the newest token, and only for
+	// `lease` after this call, measured by the node's own clock, so a paused or
+	// stalled collector cannot delete late.
+	BeginGC(lease time.Duration) (uint64, error)
 	// DeleteOld deletes each chunk only if it is at least minAge old by the
-	// node's own clock, atomically with respect to HasBatch. It returns the
+	// node's own clock, atomically with respect to HasBatch, and only under the
+	// lease identified by token (store.ErrLeaseExpired otherwise). It returns the
 	// result for each chunk and the number of bytes freed.
-	DeleteOld(hashes []store.Hash, minAge time.Duration) ([]store.DeleteStatus, int64, error)
+	DeleteOld(hashes []store.Hash, minAge time.Duration, token uint64) ([]store.DeleteStatus, int64, error)
 }
 
 // LocalNode is a Node backed by a local chunk store.

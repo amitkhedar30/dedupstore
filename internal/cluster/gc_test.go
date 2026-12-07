@@ -24,11 +24,18 @@ func (f *flaky) List(after *store.Hash, limit int) ([]store.Hash, bool, error) {
 	return f.Node.List(after, limit)
 }
 
-func (f *flaky) DeleteOld(hs []store.Hash, minAge time.Duration) ([]store.DeleteStatus, int64, error) {
+func (f *flaky) BeginGC(lease time.Duration) (uint64, error) {
+	if f.isDown() {
+		return 0, errDown
+	}
+	return f.Node.BeginGC(lease)
+}
+
+func (f *flaky) DeleteOld(hs []store.Hash, minAge time.Duration, token uint64) ([]store.DeleteStatus, int64, error) {
 	if f.isDown() {
 		return nil, 0, errDown
 	}
-	return f.Node.DeleteOld(hs, minAge)
+	return f.Node.DeleteOld(hs, minAge, token)
 }
 
 // backdateDir makes every file under dir look `age` old.
