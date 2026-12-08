@@ -93,6 +93,9 @@ func TestMutantsAreCaught(t *testing.T) {
 	for _, m := range AllMutants() {
 		m := m
 		t.Run(m.String(), func(t *testing.T) {
+			if testing.Short() && (m == MutCommitOldTerm || m == MutVoteBeforePersist) {
+				t.Skip("this bug needs hundreds to thousands of seeds; run without -short")
+			}
 			cfg := m.RunConfig()
 			for seed := int64(1); seed <= int64(limit); seed++ {
 				res := Run(seed, cfg, Options{})

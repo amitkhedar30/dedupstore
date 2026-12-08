@@ -178,3 +178,109 @@
 - **Performance:** An unchanged-data backup of the 128 MB subset took 0.732 seconds, compared with 0.737 seconds before the protocol change. For first backups, five alternating runs of the old and new clients against reset nodes produced medians of 5.148 seconds and 5.026 seconds, respectively. Old-client timings ranged from 4.280 to 7.056 seconds, while new-client timings ranged from 4.373 to 8.253 seconds. The measurements are noisy and do not establish a performance improvement or regression.
 
 - **Limitations:** The simulator's node is a model connected to the real implementation through a conformance test; real filesystem and fsync behavior are not directly simulated. The pending-then-published metadata read order is covered by a unit test rather than a simulator yield point. The `long-lease` mutant needs a more targeted test, such as a lease of approximately 1.3 times the grace period, to test the boundary properly. Pin failures are allowed during chaos testing, although the fault-free configuration asserts zero such failures. A crashed backup's pending record protects its chunks until GC expires the record. The protocol assumes node clocks do not run backwards and that backup and GC clocks agree sufficiently for the pending TTL to have meaningful behavior. The first-backup benchmark has only five runs per version and substantial timing variability, so it cannot establish a small performance difference.
+
+
+
+## Phase 4, Stage 1: Raft Core and Its Simulator
+
+### 1. Implementation
+
+- `internal/raft`: Raft implemented as a pure state machine, with no clock, network, goroutines, or direct I/O. It exposes `Tick`, `Step`, `Propose`, and `Ready`.
+- The driver is responsible for processing `Ready` in the required order: persist hard state, log truncations and entries; call `Advance`; send messages; then apply committed entries.
+- Implemented randomized election timeouts, the up-to-date vote check, a no-op entry on election, and commitment based on replication counts for entries from the leader's own term.
+- Implemented conflict-hint-based log replication, truncation only when an actual log conflict is found, and durable self-acknowledgement by the leader.
+- Out of scope: snapshots, log compaction, membership changes, and pre-vote.
+
+### 2. Simulator
+
+- `internal/raftsim`: a discrete-event simulator that uses virtual time rather than real-time sleeps.
+- Models message delay and jitter, message drops, duplication and reordering, network partitions (isolation, splits and one-way partitions), and healing.
+- Models node crashes and restarts. Unsynced writes are discarded on a crash, and in-flight messages can be lost.
+- Includes a nemesis that deliberately crashes a leader shortly after it applies an entry from an earlier term.
+- Supports different append batch sizes: 1, 2, 4, or unlimited entries per message.
+- Checks safety invariants throughout each simulation run.
+
+### 3. Invariants
+
+- **R1 — Election safety:** At most one leader can be elected in a given term.
+- **R2 — Log and application safety:** Nodes must not apply divergent or out-of-order log entries.
+- **R3 — Leader completeness:** A newly elected leader must contain every entry that was committed in an earlier term.
+- **R5 — Acknowledgement durability:** An acknowledged command must survive subsequent failures and leader changes. In this simulator, R5 follows from R2 and R3, so no planted mutant triggered R5 first.
+- **L1 — Liveness after healing:** Once the network heals and enough nodes are available, the cluster must elect a leader, commit its existing log, and successfully commit a new command across the cluster.
+
+### 4. Correct-Core Results
+
+The correct implementation was tested with the leader-targeted nemesis enabled.
+
+| Metric | 3 nodes | 5 nodes | Total |
+|---|---:|---:|---:|
+| Seeds | 3,000 | 3,000 | 6,000 |
+| Invariant violations | 0 | 0 | 0 |
+| Elections | 20,600 | 18,880 | 39,480 |
+| Crashes | 27,114 | 27,436 | 54,550 |
+| Partitions | 19,874 | 19,817 | 39,691 |
+| Messages delivered | 21.0M | 42.5M | 63.5M |
+| Acknowledged commands | 1.17M | 1.27M | 2.44M |
+| Leader-targeted crashes | 698 | 588 | 1,286 |
+
+Across both configurations, the simulator also recorded approximately 4.3 million dropped messages and 1.06 million duplicated messages. The highest term reached was 45.
+
+### 5. Planted-Bug Testing
+
+All eight planted bugs were detected.
+
+| Planted bug | First detected seed | Invariant |
+|---|---:|---|
+| `no-uptodate-check` | 1 | R3 |
+| `quorum-off-by-one` | 1 | R3 |
+| `truncate-on-stale` | 1 | R2 (apply order) |
+| `no-noop` | 5 | L1 |
+| `double-vote` | 13 | R1 |
+| `ack-before-persist` | 14 | L1 |
+| `commit-old-term` (Figure 8) | 519 | R3 |
+| `vote-before-persist` | 3,974 of 5,000 seeds | R1 |
+
+The Figure 8 bug was also reproduced using a hand-driven unit test: the correct implementation preserves the entry, whereas the planted `commit-old-term` implementation can incorrectly commit an entry from an earlier term and subsequently lose it.
+
+### 6. Additional Simulator Validation
+
+The `commit-old-term` mutant was tested without its per-mutant tuning using:
+
+`./bin/dedup simulate-raft --mutant commit-old-term --untuned --seeds 10000`
+
+It was caught at seed **458**, with an R3 violation.
+
+- Nodes: 3
+- Seeds executed before detection: 458
+- Elapsed time: 13.269 seconds
+- Elections: 3,147
+- Crashes: 4,109
+- Partitions: 2,987
+- Messages delivered: 3,202,748
+- Acknowledged commands: 179,237
+- Leader-targeted crashes: 103
+
+This establishes that the default simulation environment can detect the Figure 8 bug; detection does not require the per-mutant tuned configuration.
+
+The `vote-before-persist` mutant remains the least reliably detected bug. It was caught at seed 3,974 of the 5,000-seed test limit. Its detection depends on a specific sequence involving a granted vote, a crash before persistence, a restart, and another vote in the same term.
+
+### 7. Limitations
+
+- The simulator's driver loop currently lives in `internal/raftsim/engine.go` and is not yet shared with a real Raft node. Therefore, the simulator validates the Raft state machine and its simulated driver, but does not yet prove that a future production driver will preserve the same persistence and message ordering.
+- The crash model discards all unsynced writes. It does not model torn records or partially persisted writes. The real WAL will need checksums per record and recovery logic for incomplete records.
+- Total disk loss is not modeled.
+- Membership is static; membership changes are not implemented.
+- Snapshots and log compaction are not implemented.
+- Applying committed entries is currently recorded by the simulator. The catalog state machine will be integrated in the next stage.
+
+### 8. Next Stage
+
+Stage 2a will focus on:
+
+1. Extracting the driver into `internal/raft`, behind `Storage`, `Transport`, and `Applier` interfaces, so the simulator and real node use the same driver implementation.
+2. Ensuring persistence, message sending, and state-machine application follow the required ordering in the shared driver.
+3. Implementing the catalog state machine with idempotent commands.
+4. Adding a client supporting retries, redirects, and indeterminate outcomes.
+5. Adding linearizability checking (R4), including a stale-read planted bug.
+
+Stage 2b will introduce the `backup.Catalog` interface, first with a filesystem implementation and then with a Raft-backed implementation. The backup, garbage collection, and scrubbing systems will subsequently run against the simulated metadata group.

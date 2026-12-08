@@ -19,6 +19,7 @@ func runSimulateRaft(args []string) error {
 	var single int64
 	hasSingle, trace, keepGoing := false, false, false
 	mutName := ""
+	untuned := false
 
 	value := func(i *int) (string, error) {
 		if *i+1 >= len(args) {
@@ -75,6 +76,8 @@ func runSimulateRaft(args []string) error {
 				return err
 			}
 			mutName = v
+		case "--untuned":
+			untuned = true
 		case "--trace":
 			trace = true
 		case "--keep-going":
@@ -90,7 +93,11 @@ func runSimulateRaft(args []string) error {
 		if err != nil {
 			return err
 		}
-		cfg = m.RunConfig()
+		if untuned {
+			cfg.Mutant = m // the default environment, without the per-mutant tuning
+		} else {
+			cfg = m.RunConfig()
+		}
 	}
 	cfg.Nodes = nodes
 
