@@ -80,6 +80,8 @@ func TestRaftSeeds(t *testing.T) {
 				t.Fatal("no command was ever acknowledged")
 			case total.MaxTerm < 3:
 				t.Fatal("the term never went past 2")
+			case total.NemesisKills == 0:
+				t.Fatal("the nemesis never crashed a leader")
 			}
 		}
 	}

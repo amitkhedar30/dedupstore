@@ -206,3 +206,126 @@ func TestHigherTermMakesALeaderStepDown(t *testing.T) {
 		t.Fatalf("got %v in term %d, want follower in term 9", n.Role(), n.Term())
 	}
 }
+
+// The scenario of Figure 8 in the Raft paper, with three nodes, driven by hand.
+//
+// Node 0 has an uncommitted entry of term 2 at index 2. Node 1 has an uncommitted
+// entry of term 3 at the same index. Node 0 is elected leader of term 4 with the
+// vote of node 2, replicates its entry 2 to node 2 and, if it commits entries of
+// earlier terms by counting replicas, commits it. It then dies before its own
+// no-op reaches anyone. Node 1 wins the next election with the vote of node 2,
+// whose last entry is older than node 1's, and overwrites the committed entry.
+func TestFigure8(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		faults  Faults
+		wantBug bool
+	}{
+		{"correct", Faults{}, false},
+		{"planted bug", Faults{CommitOldTerm: true}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := func(id ID) Config {
+				return Config{ID: id, Nodes: 3, ElectionTick: 10, HeartbeatTick: 2, MaxAppendEntries: 1, Seed: int64(id) + 1, Faults: tc.faults}
+			}
+			s1 := New(cfg(0), HardState{Term: 3, Vote: None}, []Entry{cmd(1, 1), cmd(2, 2)})
+			s2 := New(cfg(1), HardState{Term: 4, Vote: None}, []Entry{cmd(1, 1), cmd(3, 2)})
+			s3 := New(cfg(2), HardState{Term: 1, Vote: None}, []Entry{cmd(1, 1)})
+
+			var s1Committed []Entry
+			// step runs a node the way a driver does: persist, Advance, then hand over the messages.
+			step := func(n *Node) []Message {
+				var out []Message
+				for n.HasReady() {
+					rd := n.Ready()
+					n.Advance(rd)
+					out = append(out, rd.Messages...)
+					if n == s1 {
+						s1Committed = append(s1Committed, rd.Committed...)
+					}
+				}
+				return out
+			}
+			to := func(msgs []Message, id ID) []Message {
+				var out []Message
+				for _, m := range msgs {
+					if m.To == id {
+						out = append(out, m)
+					}
+				}
+				return out
+			}
+			one := func(msgs []Message, typ MsgType) Message {
+				if len(msgs) != 1 || msgs[0].Type != typ {
+					t.Fatalf("expected exactly one %v message, got %+v", typ, msgs)
+				}
+				return msgs[0]
+			}
+			tickToCandidate := func(n *Node) {
+				for i := 0; i < 1000 && n.Role() != Candidate; i++ {
+					n.Tick()
+				}
+				if n.Role() != Candidate {
+					t.Fatalf("node %d never became a candidate", n.ID())
+				}
+			}
+
+			// Node 0 campaigns for term 4. Node 1 is cut off, so only node 2 hears it.
+			tickToCandidate(s1)
+			s3.Step(one(to(step(s1), 2), MsgRequestVote))
+			for _, m := range step(s3) {
+				s1.Step(m)
+			}
+			if s1.Role() != Leader || s1.Term() != 4 {
+				t.Fatalf("node 0 is %v in term %d, want leader of term 4", s1.Role(), s1.Term())
+			}
+
+			// Its first Append (the no-op) is rejected: node 2 lacks entry 2. Then entry 2
+			// goes out alone, and node 2 acknowledges it.
+			s3.Step(one(to(step(s1), 2), MsgAppend))
+			for _, m := range step(s3) {
+				s1.Step(m)
+			}
+			s3.Step(one(to(step(s1), 2), MsgAppend))
+			for _, m := range step(s3) {
+				s1.Step(m)
+			}
+			step(s1) // the Append carrying the no-op is lost, and node 0 dies
+
+			committedEarly := false
+			for _, e := range s1Committed {
+				if e.Index == 2 && e.Term == 2 {
+					committedEarly = true
+				}
+			}
+			if committedEarly != tc.wantBug {
+				t.Fatalf("node 0 committed entry 2 (term 2) on one acknowledgement, before its own term's entry was replicated: %v, want %v", committedEarly, tc.wantBug)
+			}
+
+			// Node 1 campaigns for term 5. Node 0 is gone, so only node 2 hears it.
+			tickToCandidate(s2)
+			for i := 0; i < 50; i++ {
+				quiet := true
+				for _, p := range [][2]*Node{{s2, s3}, {s3, s2}} {
+					for _, m := range to(step(p[0]), p[1].ID()) {
+						p[1].Step(m)
+						quiet = false
+					}
+				}
+				if quiet {
+					break
+				}
+			}
+			if s2.Role() != Leader || s2.Term() != 5 {
+				t.Fatalf("node 1 is %v in term %d, want leader of term 5", s2.Role(), s2.Term())
+			}
+			e2, ok := s3.EntryAt(2)
+			if !ok || e2.Term != 3 {
+				t.Fatalf("node 2's entry 2 should now be node 1's entry of term 3, got %+v", e2)
+			}
+			if lost := committedEarly && e2.Term != 2; lost != tc.wantBug {
+				t.Fatalf("a committed entry was overwritten: %v, want %v", lost, tc.wantBug)
+			}
+		})
+	}
+}

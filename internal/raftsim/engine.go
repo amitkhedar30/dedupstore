@@ -34,11 +34,13 @@ type Config struct {
 	DropProb   float64
 	DupProb    float64
 
-	ChaosMs       int // how often the environment acts
-	CrashProb     float64
-	RestartProb   float64
-	PartitionProb float64
-	HealProb      float64
+	ChaosMs         int // how often the environment acts
+	CrashProb       float64
+	RestartProb     float64
+	PartitionProb   float64
+	HealProb        float64
+	OldTermKillProb float64 // a leader that applies an entry of an earlier term is crashed soon after
+	CrashDropProb   float64 // a crash loses the messages the node still had in flight
 
 	ClientMs int // how often a client proposes a command
 
@@ -54,10 +56,12 @@ type Config struct {
 // DefaultConfig is a chaotic run: crashes, partitions, loss, duplication, reordering.
 func DefaultConfig() Config {
 	return Config{
-		Nodes: 3, TickMs: 10, ElectionTick: 15, HeartbeatTick: 3, MaxAppend: 2,
+		Nodes: 3, TickMs: 10, ElectionTick: 15, HeartbeatTick: 3,
+		MaxAppend:  0, // each run picks 1, 2, 4 or no limit from its seed
 		MinDelayMs: 1, MaxDelayMs: 15, SlowProb: 0.03, SlowMaxMs: 300,
 		DropProb: 0.02, DupProb: 0.02,
 		ChaosMs: 40, CrashProb: 0.03, RestartProb: 0.10, PartitionProb: 0.03, HealProb: 0.08,
+		OldTermKillProb: 0.3, CrashDropProb: 0.5,
 		ClientMs:        20,
 		ChaosDurationMs: 12000, HealDurationMs: 6000, FinalDurationMs: 2000,
 		SyncDelayMaxMs: 20,
@@ -69,6 +73,7 @@ func QuietConfig() Config {
 	c := DefaultConfig()
 	c.DropProb, c.DupProb, c.SlowProb = 0, 0, 0
 	c.CrashProb, c.PartitionProb = 0, 0
+	c.OldTermKillProb, c.CrashDropProb = 0, 0
 	return c
 }
 
@@ -83,6 +88,7 @@ type Stats struct {
 	Proposed, Rejected, Acked                       int
 	Delivered, Dropped, Duplicated                  int
 	MaxTerm, MaxCommit                              uint64
+	NemesisKills                                    int
 }
 
 // Add accumulates o into s.
@@ -98,6 +104,7 @@ func (s *Stats) Add(o Stats) {
 	s.Delivered += o.Delivered
 	s.Dropped += o.Dropped
 	s.Duplicated += o.Duplicated
+	s.NemesisKills += o.NemesisKills
 	if o.MaxTerm > s.MaxTerm {
 		s.MaxTerm = o.MaxTerm
 	}
@@ -155,15 +162,17 @@ const (
 	evSync
 	evChaos
 	evClient
+	evKill
 )
 
 type event struct {
-	at   int64
-	seq  uint64
-	kind evKind
-	node int
-	gen  uint64
-	msg  raft.Message
+	at        int64
+	seq       uint64
+	kind      evKind
+	node      int
+	gen       uint64
+	msg       raft.Message
+	cancelled bool
 }
 
 type eventHeap []*event
@@ -186,15 +195,16 @@ func (h *eventHeap) Pop() any {
 }
 
 type simNode struct {
-	id       int
-	up       bool
-	gen      uint64
-	restarts int
-	core     *raft.Node
-	disk     *simStorage
-	applied  uint64
-	lastRole raft.Role
-	lastTerm uint64
+	id         int
+	up         bool
+	gen        uint64
+	restarts   int
+	core       *raft.Node
+	disk       *simStorage
+	applied    uint64
+	lastRole   raft.Role
+	lastTerm   uint64
+	rolledTerm uint64
 }
 
 type proposal struct {
@@ -242,8 +252,9 @@ type Engine struct {
 	pending      map[int]map[uint64]proposal
 	acked        []ack
 
-	failure *Violation
-	stats   Stats
+	failure   *Violation
+	stats     Stats
+	maxAppend int
 }
 
 func (e *Engine) stream(name string) *rand.Rand {
@@ -256,7 +267,7 @@ func (e *Engine) coreConfig(id, restarts int) raft.Config {
 	return raft.Config{
 		ID: raft.ID(id), Nodes: e.cfg.Nodes,
 		ElectionTick: e.cfg.ElectionTick, HeartbeatTick: e.cfg.HeartbeatTick,
-		MaxAppendEntries: e.cfg.MaxAppend,
+		MaxAppendEntries: e.maxAppend,
 		Seed:             int64(binary.BigEndian.Uint64(sum[:8])),
 		Faults:           e.faults,
 	}
@@ -276,6 +287,16 @@ func newEngine(seed int64, cfg Config, opt Options) *Engine {
 	}
 	e.rng = e.stream("chaos")
 	e.netRng = e.stream("net")
+
+	switch {
+	case cfg.MaxAppend > 0:
+		e.maxAppend = cfg.MaxAppend
+	case cfg.MaxAppend < 0:
+		e.maxAppend = 0 // no limit
+	default:
+		e.maxAppend = []int{1, 2, 4, 0}[e.stream("maxappend").Intn(4)]
+	}
+
 	for i := 0; i < cfg.Nodes; i++ {
 		n := &simNode{id: i, up: true, disk: newStorage(), lastRole: raft.Follower}
 		n.core = raft.New(e.coreConfig(i, 0), n.disk.durable.hs, n.disk.durable.log[1:])
@@ -328,6 +349,10 @@ func (e *Engine) handle(ev *event) {
 		e.process(n)
 		e.push(&event{at: e.now + int64(e.cfg.TickMs), kind: evTick, node: ev.node, gen: ev.gen})
 	case evDeliver:
+		if ev.cancelled {
+			e.stats.Dropped++
+			return
+		}
 		m := ev.msg
 		to := e.nodes[int(m.To)]
 		if !to.up || e.blocked[[2]int{int(m.From), to.id}] {
@@ -348,6 +373,12 @@ func (e *Engine) handle(ev *event) {
 			e.chaos()
 		}
 		e.push(&event{at: e.now + int64(e.cfg.ChaosMs), kind: evChaos})
+	case evKill:
+		n := e.nodes[ev.node]
+		if !e.quiet && n.up && n.gen == ev.gen {
+			e.stats.NemesisKills++
+			e.crash(n)
+		}
 	case evClient:
 		if e.clients && !e.quiet {
 			e.clientStep()
@@ -450,6 +481,12 @@ func (e *Engine) apply(n *simNode, ent raft.Entry) {
 		}
 	}
 	if p, ok := e.pending[n.id][ent.Index]; ok {
+		if !e.quiet && n.up && n.core.Role() == raft.Leader && ent.Term < n.core.Term() && n.rolledTerm != n.core.Term() {
+			n.rolledTerm = n.core.Term() // one roll per leadership, not one per applied entry
+			if e.rng.Float64() < e.cfg.OldTermKillProb {
+				e.push(&event{at: e.now + 1 + int64(e.rng.Intn(e.cfg.MaxDelayMs)), kind: evKill, node: n.id, gen: n.gen})
+			}
+		}
 		if ent.Term == p.term && string(ent.Data) == p.data {
 			e.acked = append(e.acked, ack{index: ent.Index, term: ent.Term, data: p.data})
 			e.stats.Acked++
@@ -566,6 +603,13 @@ func (e *Engine) crash(n *simNode) {
 	n.up = false
 	n.gen++
 	n.disk.crash()
+	if e.rng.Float64() < e.cfg.CrashDropProb {
+		for _, ev := range e.q {
+			if ev.kind == evDeliver && ev.msg.From == raft.ID(n.id) {
+				ev.cancelled = true
+			}
+		}
+	}
 	e.pending[n.id] = map[uint64]proposal{}
 	e.stats.Crashes++
 	e.trace.add(true, "t=%d node %d crashes (its durable log ends at %d)", e.now, n.id, len(n.disk.durable.log)-1)

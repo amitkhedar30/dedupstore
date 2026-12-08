@@ -106,7 +106,8 @@ func (m Mutant) RunConfig() Config {
 	c := DefaultConfig()
 	c.Mutant = m
 	if m == MutCommitOldTerm {
-		c.MaxAppend = 1 // entries must be able to replicate one at a time for this bug to show
+		c.MaxAppend = 1 // the old entry and the no-op must go out separately for this bug to show
+		c.OldTermKillProb = 0.7
 	}
 	return c
 }
