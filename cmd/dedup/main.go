@@ -131,6 +131,8 @@ func run(args []string) error {
 		return runDeleteSnapshot(args[1:])
 	case "simulate":
 		return runSimulate(args[1:])
+	case "simulate-raft":
+		return runSimulateRaft(args[1:])
 	default:
 		return usageErr()
 	}
