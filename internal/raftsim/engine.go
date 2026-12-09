@@ -501,8 +501,31 @@ func (e *Engine) observe(n *simNode) {
 		e.onElected(n)
 	}
 	n.lastRole, n.lastTerm = c.Role(), c.Term()
+	e.checkDurabilityClaim(n)
 	if c.Term() > e.stats.MaxTerm {
 		e.stats.MaxTerm = c.Term()
+	}
+}
+
+// checkDurabilityClaim is D1: a node must never believe more of its log is
+// durable than its disk holds. A leader counts its own durable entries toward a
+// commit, so a false claim here can commit an entry that exists on too few
+// disks. The same index and term mean the same entry and the same prefix, so
+// comparing the entry at the claimed index is enough.
+func (e *Engine) checkDurabilityClaim(n *simNode) {
+	p := n.core.Persisted()
+	if p == 0 || e.failure != nil {
+		return
+	}
+	ent, ok := n.core.EntryAt(p)
+	log := n.disk.durable.log
+	if !ok || int(p) >= len(log) || log[p].Term != ent.Term {
+		have := "nothing"
+		if int(p) < len(log) {
+			have = fmt.Sprintf("an entry of term %d", log[p].Term)
+		}
+		e.fail("D1", "node %d believes its log is durable up to index %d (term %d), but its disk has %s there (durable log ends at %d)",
+			n.id, p, ent.Term, have, len(log)-1)
 	}
 }
 

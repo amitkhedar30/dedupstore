@@ -213,6 +213,9 @@ func (n *Node) Lead() ID            { return n.lead }
 func (n *Node) CommitIndex() uint64 { return n.commitIndex }
 func (n *Node) LastIndex() uint64   { return n.lastIndex() }
 
+// Persisted is the index up to which the node believes its log is durable.
+func (n *Node) Persisted() uint64 { return n.persisted }
+
 // EntryAt returns the log entry at index i, if the log has one.
 func (n *Node) EntryAt(i uint64) (Entry, bool) {
 	if i == 0 || i > n.lastIndex() {

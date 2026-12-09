@@ -306,3 +306,11 @@ Stage 1's simulator persisted instantly inside one event, so no crash could land
 3. **`lying-disk`** (the disk acknowledges at once but the term and vote become durable a few ms later; this replaces `vote-before-persist`) is caught within 1,000 seeds once a vote nemesis crashes a node shortly after it grants a vote. Stage 1 caught `vote-before-persist` at seed 3,974 of 5,000.
 4. The other six planted bugs are still caught. Their seed numbers will change, because the new storage model consumes randomness differently, so old and new seed numbers are not comparable.
 5. **`stale-advance`** (added after the first results: `Advance` trusts `StableTo` as it did before the fix in section 9) is the bug that only a unit test covers today. To reach it, a follower must have a write in flight, be overwritten, see the old write complete, later become leader, count the entry it does not hold toward a commit, and then lose it. Prediction: **not caught within 5,000 seeds**, with about 55% confidence. If that is right, the simulator has a blind spot on this path and the unit test is the only evidence for the fix.
+
+### Result: `stale-advance` and a new invariant, D1
+
+`stale-advance` was **not caught in 5,000 seeds**, as predicted. The simulator cannot reach the bug through its end-to-end checks (R1 to R5, L1); only the unit test covered the fix.
+
+A check that can fail closer to the cause: **D1**, evaluated after every event on every live node: the node's claim that its log is durable up to index `persisted` must match the disk (the durable log has the same term at that index).
+
+Prediction for D1, written before running it: **`stale-advance` is caught by D1 within 5,000 seeds** (about 70% confidence; if it never is, the overwrite-during-write path is unreachable in the simulator and needs a targeted nemesis), and **D1 stays silent on the correct core for 3,000 seeds at 3 and 5 nodes** (about 85%).
