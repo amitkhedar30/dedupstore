@@ -125,6 +125,7 @@ type Ready struct {
 	Messages     []Message
 	Committed    []Entry // entries that are now committed and not yet delivered
 	StableTo     uint64  // after persisting, the durable log ends at this index
+	StableTerm   uint64  // the term of the entry at StableTo when this Ready was cut (0 if StableTo is 0)
 }
 
 // Faults are deliberate bugs, for the simulator only. Each one plants a known
@@ -582,6 +583,7 @@ func (n *Node) Ready() Ready {
 		n.stableTo = n.lastIndex()
 	}
 	rd.StableTo = n.lastIndex()
+	rd.StableTerm = n.log[rd.StableTo].Term
 	rd.Messages = n.msgs
 	n.msgs = nil
 	if n.commitIndex > n.lastApplied {
@@ -594,8 +596,13 @@ func (n *Node) Ready() Ready {
 
 // Advance tells the node that the driver has persisted rd. A leader then counts
 // its own entries toward a commit.
+//
+// A write can complete after the log was truncated and appended to again. The
+// disk then holds the old entries, so Advance raises persisted only if the log
+// still has the entry the write ended with: the same index and term mean the
+// same entry and the same prefix before it.
 func (n *Node) Advance(rd Ready) {
-	if rd.StableTo > n.persisted && rd.StableTo <= n.lastIndex() {
+	if rd.StableTo > n.persisted && rd.StableTo <= n.lastIndex() && n.log[rd.StableTo].Term == rd.StableTerm {
 		n.persisted = rd.StableTo
 	}
 	if n.role == Leader {
