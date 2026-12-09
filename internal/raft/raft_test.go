@@ -363,3 +363,15 @@ func TestAdvanceIgnoresACompletionForOverwrittenEntries(t *testing.T) {
 		t.Fatalf("persisted = %d after the second completion, want 2", n.persisted)
 	}
 }
+
+func TestTrustStableToFaultReproducesTheBug(t *testing.T) {
+	n := fresh(0, Faults{TrustStableTo: true})
+	n.Step(Message{Type: MsgAppend, From: 1, To: 0, Term: 1, PrevLogIndex: 0, PrevLogTerm: 0, Entries: []Entry{cmd(1, 1), cmd(1, 2)}})
+	first := n.Ready()
+	n.Step(Message{Type: MsgAppend, From: 2, To: 0, Term: 2, PrevLogIndex: 0, PrevLogTerm: 0, Entries: []Entry{cmd(2, 1), cmd(2, 2)}})
+	n.Ready()
+	n.Advance(first)
+	if n.persisted != 2 {
+		t.Fatalf("the planted bug should count the overwritten entries as durable: persisted = %d, want 2", n.persisted)
+	}
+}

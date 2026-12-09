@@ -10,7 +10,7 @@ import (
 // Run executes one simulation and returns its result. It never panics.
 //
 // The run has three phases. In the chaos phase clients propose commands while
-// nodes crash and restart (losing unsynced writes) and the network drops,
+// nodes crash and restart (a write in flight is torn) and the network drops,
 // duplicates, delays and partitions messages, and R1 to R3 are checked after
 // every event. In the quiet phase everything is repaired, and liveness is
 // checked: a leader emerges and commits its whole log. In the final phase one
@@ -100,14 +100,14 @@ func (e *Engine) finalProposal() {
 	e.nextCmd++
 	data := make([]byte, 8)
 	binary.BigEndian.PutUint64(data, e.nextCmd)
-	idx, term, ok := l.core.Propose(data)
+	idx, term, ok := l.drv.Propose(data)
 	if !ok {
 		e.fail("harness", "the leader refused a proposal")
 		return
 	}
 	e.pending[l.id][idx] = proposal{term: term, data: string(data)}
 	e.stats.Proposed++
-	e.process(l)
+	e.observe(l)
 	if err := e.AdvanceTo(e.now + e.cfg.FinalDurationMs); err != nil {
 		return
 	}

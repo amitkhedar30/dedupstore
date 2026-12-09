@@ -19,8 +19,9 @@ const (
 	MutQuorumOffByOne
 	MutDoubleVote
 	MutNoNoop
-	MutAckBeforePersist
-	MutVoteBeforePersist
+	MutSendBeforePersist
+	MutLyingDisk
+	MutStaleAdvance
 )
 
 var mutantNames = []string{
@@ -31,8 +32,9 @@ var mutantNames = []string{
 	MutQuorumOffByOne:    "quorum-off-by-one",
 	MutDoubleVote:        "double-vote",
 	MutNoNoop:            "no-noop",
-	MutAckBeforePersist:  "ack-before-persist",
-	MutVoteBeforePersist: "vote-before-persist",
+	MutSendBeforePersist: "send-before-persist",
+	MutLyingDisk:         "lying-disk",
+	MutStaleAdvance:      "stale-advance",
 }
 
 func (m Mutant) String() string {
@@ -46,7 +48,7 @@ func (m Mutant) String() string {
 func AllMutants() []Mutant {
 	return []Mutant{
 		MutNoUpToDateCheck, MutCommitOldTerm, MutTruncateOnStale, MutQuorumOffByOne,
-		MutDoubleVote, MutNoNoop, MutAckBeforePersist, MutVoteBeforePersist,
+		MutDoubleVote, MutNoNoop, MutSendBeforePersist, MutLyingDisk, MutStaleAdvance,
 	}
 }
 
@@ -77,29 +79,23 @@ func (m Mutant) faults() raft.Faults {
 		return raft.Faults{DoubleVote: true}
 	case MutNoNoop:
 		return raft.Faults{NoNoop: true}
+	case MutStaleAdvance:
+		return raft.Faults{TrustStableTo: true}
 	}
 	return raft.Faults{}
 }
 
-// DriverBug is a mistake in how the driver persists, which is where "persist
-// before you answer" is enforced.
-type DriverBug int
-
-const (
-	DriverNone DriverBug = iota
-	DriverAckBeforePersist
-	DriverVoteBeforePersist
-)
-
-func (m Mutant) driver() DriverBug {
-	switch m {
-	case MutAckBeforePersist:
-		return DriverAckBeforePersist
-	case MutVoteBeforePersist:
-		return DriverVoteBeforePersist
+// driverFaults returns the bug planted in the shared driver, if this mutant is one.
+func (m Mutant) driverFaults() raft.DriverFaults {
+	if m == MutSendBeforePersist {
+		return raft.DriverFaults{SendBeforePersist: true}
 	}
-	return DriverNone
+	return raft.DriverFaults{}
 }
+
+// lyingDisk reports whether this mutant is a disk that acknowledges a write
+// before the term and vote are durable.
+func (m Mutant) lyingDisk() bool { return m == MutLyingDisk }
 
 // RunConfig returns the configuration for running with this mutant.
 func (m Mutant) RunConfig() Config {

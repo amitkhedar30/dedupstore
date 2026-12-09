@@ -137,6 +137,7 @@ type Faults struct {
 	QuorumOffByOne  bool // commit with one acknowledgement too few
 	DoubleVote      bool // vote for several candidates in one term
 	NoNoop          bool // a new leader does not append a no-op entry
+	TrustStableTo   bool // Advance trusts rd.StableTo without checking that the log still has the entry the write ended with
 }
 
 // Config configures a node.
@@ -211,6 +212,9 @@ func (n *Node) Role() Role          { return n.role }
 func (n *Node) Lead() ID            { return n.lead }
 func (n *Node) CommitIndex() uint64 { return n.commitIndex }
 func (n *Node) LastIndex() uint64   { return n.lastIndex() }
+
+// Persisted is the index up to which the node believes its log is durable.
+func (n *Node) Persisted() uint64 { return n.persisted }
 
 // EntryAt returns the log entry at index i, if the log has one.
 func (n *Node) EntryAt(i uint64) (Entry, bool) {
@@ -602,7 +606,7 @@ func (n *Node) Ready() Ready {
 // still has the entry the write ended with: the same index and term mean the
 // same entry and the same prefix before it.
 func (n *Node) Advance(rd Ready) {
-	if rd.StableTo > n.persisted && rd.StableTo <= n.lastIndex() && n.log[rd.StableTo].Term == rd.StableTerm {
+	if rd.StableTo > n.persisted && rd.StableTo <= n.lastIndex() && (n.cfg.Faults.TrustStableTo || n.log[rd.StableTo].Term == rd.StableTerm) {
 		n.persisted = rd.StableTo
 	}
 	if n.role == Leader {

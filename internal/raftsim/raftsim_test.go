@@ -82,6 +82,10 @@ func TestRaftSeeds(t *testing.T) {
 				t.Fatal("the term never went past 2")
 			case total.NemesisKills == 0:
 				t.Fatal("the nemesis never crashed a leader")
+			case total.VoteKills == 0:
+				t.Fatal("the vote nemesis never crashed a node after it granted a vote")
+			case total.TornWrites == 0:
+				t.Fatal("no crash ever found a write in flight, so torn writes were never exercised")
 			}
 		}
 	}
@@ -93,9 +97,6 @@ func TestMutantsAreCaught(t *testing.T) {
 	for _, m := range AllMutants() {
 		m := m
 		t.Run(m.String(), func(t *testing.T) {
-			if testing.Short() && (m == MutCommitOldTerm || m == MutVoteBeforePersist) {
-				t.Skip("this bug needs hundreds to thousands of seeds; run without -short")
-			}
 			cfg := m.RunConfig()
 			for seed := int64(1); seed <= int64(limit); seed++ {
 				res := Run(seed, cfg, Options{})
