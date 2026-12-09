@@ -294,3 +294,14 @@ Fix: `Ready` carries `StableTerm`, the term of the entry at `StableTo` when the 
 Evidence: `TestAdvanceIgnoresACompletionForOverwrittenEntries` failed before the fix (durable index 2, should be 0) and passes after it. The existing suite still passes, and 1,500 seeds each at 3 and 5 nodes ran with no violations.
 
 Limit: the stage 1 simulator persists instantly, so no seed can reach this path. Only the unit test covers it until the shared driver and asynchronous `Storage` of stage 2a-1 exist.
+
+## Phase 4, Stage 2a-1: shared driver and a real crash model
+
+### Predictions (written before any run of the new code)
+
+Stage 1's simulator persisted instantly inside one event, so no crash could land between "write issued" and "write durable". Stage 2a-1 moves the persist, Advance, send, apply loop into `internal/raft` behind `Storage`, `Transport` and `Applier`, makes writes asynchronous, and lets a crash leave a random prefix of the in-flight write durable (hard state, then truncation, then entries).
+
+1. **A correct core and driver, 3 and 5 nodes, 3,000 seeds each, still show zero violations.** Confidence: about even. The alternative is that the new crash model finds a bug in the core or the driver, which would be a real finding, and I will fix the cause and not the check.
+2. **`send-before-persist`** (driver sends when the Ready is cut, not when the write completes) is caught within 100 seeds. Stage 1's `ack-before-persist` was caught at seed 14.
+3. **`lying-disk`** (the disk acknowledges at once but the term and vote become durable a few ms later; this replaces `vote-before-persist`) is caught within 1,000 seeds once a vote nemesis crashes a node shortly after it grants a vote. Stage 1 caught `vote-before-persist` at seed 3,974 of 5,000.
+4. The other six planted bugs are still caught. Their seed numbers will change, because the new storage model consumes randomness differently, so old and new seed numbers are not comparable.
