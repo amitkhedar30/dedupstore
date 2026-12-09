@@ -329,3 +329,37 @@ func TestFigure8(t *testing.T) {
 		})
 	}
 }
+
+// With a write in flight, a follower can have its log overwritten. When the old
+// write completes, the disk holds the old entries, not the ones the node has now,
+// so Advance must not count them as durable.
+func TestAdvanceIgnoresACompletionForOverwrittenEntries(t *testing.T) {
+	n := fresh(0, Faults{})
+
+	// Leader 1 (term 1) sends entries 1 and 2. The driver starts writing them.
+	n.Step(Message{Type: MsgAppend, From: 1, To: 0, Term: 1, PrevLogIndex: 0, PrevLogTerm: 0, Entries: []Entry{cmd(1, 1), cmd(1, 2)}})
+	first := n.Ready()
+	if first.StableTo != 2 || len(first.Entries) != 2 {
+		t.Fatalf("first Ready: %+v", first)
+	}
+
+	// Before that write completes, leader 2 (term 2) overwrites both entries.
+	n.Step(Message{Type: MsgAppend, From: 2, To: 0, Term: 2, PrevLogIndex: 0, PrevLogTerm: 0, Entries: []Entry{cmd(2, 1), cmd(2, 2)}})
+	second := n.Ready()
+	if second.TruncateFrom != 1 || len(second.Entries) != 2 || second.StableTo != 2 {
+		t.Fatalf("second Ready: %+v", second)
+	}
+
+	// The first write completes. The disk now holds the term-1 entries, which are
+	// not what this node's log says, so nothing of the current log is durable.
+	n.Advance(first)
+	if n.persisted != 0 {
+		t.Fatalf("persisted = %d after the stale completion, want 0: the disk does not hold the current entries", n.persisted)
+	}
+
+	// The second write completes, and now the current log is on disk.
+	n.Advance(second)
+	if n.persisted != 2 {
+		t.Fatalf("persisted = %d after the second completion, want 2", n.persisted)
+	}
+}

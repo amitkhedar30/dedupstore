@@ -284,3 +284,13 @@ Stage 2a will focus on:
 5. Adding linearizability checking (R4), including a stale-read planted bug.
 
 Stage 2b will introduce the `backup.Catalog` interface, first with a filesystem implementation and then with a Raft-backed implementation. The backup, garbage collection, and scrubbing systems will subsequently run against the simulated metadata group.
+
+### 9. Finding after stage 1: `Advance` trusted `StableTo`
+
+`Node.Advance` raised the durable index to `rd.StableTo` after checking only that it did not exceed the end of the log. If a write is still in flight, a follower can truncate and re-append entries; when the old write then completes, the disk holds the old entries but the node counts the new ones as durable. A node that later became leader would count a copy it does not have toward a commit.
+
+Fix: `Ready` carries `StableTerm`, the term of the entry at `StableTo` when the Ready was cut, and `Advance` raises the durable index only if the log still has that term at that index (the same index and term mean the same entry and the same prefix).
+
+Evidence: `TestAdvanceIgnoresACompletionForOverwrittenEntries` failed before the fix (durable index 2, should be 0) and passes after it. The existing suite still passes, and 1,500 seeds each at 3 and 5 nodes ran with no violations.
+
+Limit: the stage 1 simulator persists instantly, so no seed can reach this path. Only the unit test covers it until the shared driver and asynchronous `Storage` of stage 2a-1 exist.
