@@ -21,6 +21,7 @@ const (
 	MutNoNoop
 	MutSendBeforePersist
 	MutLyingDisk
+	MutStaleAdvance
 )
 
 var mutantNames = []string{
@@ -33,6 +34,7 @@ var mutantNames = []string{
 	MutNoNoop:            "no-noop",
 	MutSendBeforePersist: "send-before-persist",
 	MutLyingDisk:         "lying-disk",
+	MutStaleAdvance:      "stale-advance",
 }
 
 func (m Mutant) String() string {
@@ -46,7 +48,7 @@ func (m Mutant) String() string {
 func AllMutants() []Mutant {
 	return []Mutant{
 		MutNoUpToDateCheck, MutCommitOldTerm, MutTruncateOnStale, MutQuorumOffByOne,
-		MutDoubleVote, MutNoNoop, MutSendBeforePersist, MutLyingDisk,
+		MutDoubleVote, MutNoNoop, MutSendBeforePersist, MutLyingDisk, MutStaleAdvance,
 	}
 }
 
@@ -77,6 +79,8 @@ func (m Mutant) faults() raft.Faults {
 		return raft.Faults{DoubleVote: true}
 	case MutNoNoop:
 		return raft.Faults{NoNoop: true}
+	case MutStaleAdvance:
+		return raft.Faults{TrustStableTo: true}
 	}
 	return raft.Faults{}
 }
