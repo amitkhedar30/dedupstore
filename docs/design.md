@@ -266,8 +266,8 @@ The `vote-before-persist` mutant remains the least reliably detected bug. It was
 
 ### 7. Limitations
 
-- The simulator's driver loop currently lives in `internal/raftsim/engine.go` and is not yet shared with a real Raft node. Therefore, the simulator validates the Raft state machine and its simulated driver, but does not yet prove that a future production driver will preserve the same persistence and message ordering.
-- The crash model discards all unsynced writes. It does not model torn records or partially persisted writes. The real WAL will need checksums per record and recovery logic for incomplete records.
+- (Resolved in stage 2a-1: the driver now lives in `internal/raft/driver.go`.) The simulator's driver loop currently lives in `internal/raftsim/engine.go` and is not yet shared with a real Raft node. Therefore, the simulator validates the Raft state machine and its simulated driver, but does not yet prove that a future production driver will preserve the same persistence and message ordering.
+- (Resolved in stage 2a-1: a write in flight at a crash leaves a random prefix of its records.) The crash model discards all unsynced writes. It does not model torn records or partially persisted writes. The real WAL will need checksums per record and recovery logic for incomplete records.
 - Total disk loss is not modeled.
 - Membership is static; membership changes are not implemented.
 - Snapshots and log compaction are not implemented.
@@ -314,3 +314,35 @@ Stage 1's simulator persisted instantly inside one event, so no crash could land
 A check that can fail closer to the cause: **D1**, evaluated after every event on every live node: the node's claim that its log is durable up to index `persisted` must match the disk (the durable log has the same term at that index).
 
 Prediction for D1, written before running it: **`stale-advance` is caught by D1 within 5,000 seeds** (about 70% confidence; if it never is, the overwrite-during-write path is unreachable in the simulator and needs a targeted nemesis), and **D1 stays silent on the correct core for 3,000 seeds at 3 and 5 nodes** (about 85%).
+
+### Results
+
+Environment: the Raft simulator with the shared driver, an asynchronous disk (a write takes 1 to 8 virtual ms), torn writes on crash, the vote nemesis (a node that grants a vote is crashed 1 to 10 ms later with probability 0.15), and invariants R1 to R5, L1 and D1. Seed numbers are not comparable with stage 1, because the storage model consumes randomness differently.
+
+**Correct core and driver.** 3 nodes and 5 nodes, seeds 1 to 3,000 each: **zero violations**. Activity: 3 nodes, 31,181 crashes of which 1,782 found a write in flight, 4,068 vote-nemesis kills and 884 leader-nemesis kills; 5 nodes, 37,437 crashes of which 2,201 found a write in flight, 9,898 vote kills and 655 leader kills. The determinism test passes. Only about 6% of crashes tear a write, so torn-write coverage is real but thin.
+
+**Planted bugs** (default environment, up to 5,000 seeds, all caught):
+
+| Planted bug | First detected seed | Invariant |
+|---|---:|---|
+| `no-uptodate-check` | 1 | R3 |
+| `quorum-off-by-one` | 3 | R3 |
+| `truncate-on-stale` | 1 | R2 |
+| `no-noop` | 5 | L1 |
+| `double-vote` | 1 | R1 |
+| `send-before-persist` (driver) | 20 | L1 |
+| `commit-old-term` (Figure 8, tuned) | 28 | R3 |
+| `lying-disk` | 269 | R1 |
+| `stale-advance` | 160 | D1 |
+
+`commit-old-term` without its per-mutant tuning (default environment) is caught at seed 140 of 20,000. `lying-disk` was seed 3,974 as `vote-before-persist` in stage 1.
+
+**Predictions against outcomes.**
+
+1. Zero violations on the correct core at 3 and 5 nodes: **held.** The new crash model did not find a bug in the core or the driver in 6,000 seeds. It did expose an evidence gap, below.
+2. `send-before-persist` caught within 100 seeds: **held** (seed 20).
+3. `lying-disk` caught within 1,000 seeds: **held** (seed 269; stage 1 needed 3,974).
+4. The other planted bugs still caught: **held.**
+5. `stale-advance` not caught in 5,000 seeds: **held, so the prediction was right and the simulator had a blind spot.** The end-to-end checks never saw the bug, and only a unit test covered the fix. D1 closes that: caught at seed 160, and silent on the correct core for 3,000 seeds at 3 and 5 nodes (both D1 predictions held).
+
+**Limits.** `send-before-persist` is caught as a liveness failure (L1), not a safety violation, as `ack-before-persist` was in stage 1. `lying-disk` models only the term and vote becoming durable late; a disk that lies about log entries is covered by `send-before-persist` from the node's point of view but is not modeled separately. The disk keeps one write in flight, completes in order and never reorders or corrupts records mid-log, and total disk loss is still not modeled. The driver keeps one write in flight and cuts nothing while it waits, which costs throughput that a real node may want back by pipelining. The mutant test now runs all nine bugs under `-short`, which raised `go test -short -race` for these two packages from about 23 s to about 63 s on the machine used here.
