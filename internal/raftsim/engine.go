@@ -1,7 +1,8 @@
 // Package raftsim runs Raft nodes inside a deterministic discrete-event
 // simulation: virtual time, a simulated network that drops, duplicates, delays
-// and partitions messages, simulated disks that lose unsynced writes when a node
-// crashes, and invariants checked after every event. A run is fully determined
+// and partitions messages, simulated disks whose writes take time and whose
+// in-flight write is torn when a node crashes, and invariants checked after
+// every event. A run is fully determined
 // by its seed, so any failure can be replayed exactly.
 package raftsim
 
@@ -40,6 +41,8 @@ type Config struct {
 	PartitionProb   float64
 	HealProb        float64
 	OldTermKillProb float64 // a leader that applies an entry of an earlier term is crashed soon after
+	VoteKillProb    float64 // a node that has just sent a granted vote is crashed soon after
+	VoteKillMaxMs   int     // how soon: between 1 and this many ms after the vote is sent
 	CrashDropProb   float64 // a crash loses the messages the node still had in flight
 
 	ClientMs int // how often a client proposes a command
@@ -48,7 +51,8 @@ type Config struct {
 	HealDurationMs  int64
 	FinalDurationMs int64
 
-	SyncDelayMaxMs int // for the persist bugs: how late a delayed sync lands
+	WriteDelayMaxMs int // a write takes between 1 and this many ms to become durable
+	SyncDelayMaxMs  int // the lying disk's hard state becomes durable this late, at most
 
 	Mutant Mutant
 }
@@ -61,10 +65,10 @@ func DefaultConfig() Config {
 		MinDelayMs: 1, MaxDelayMs: 15, SlowProb: 0.03, SlowMaxMs: 300,
 		DropProb: 0.02, DupProb: 0.02,
 		ChaosMs: 40, CrashProb: 0.03, RestartProb: 0.10, PartitionProb: 0.03, HealProb: 0.08,
-		OldTermKillProb: 0.3, CrashDropProb: 0.5,
+		OldTermKillProb: 0.3, VoteKillProb: 0.15, VoteKillMaxMs: 10, CrashDropProb: 0.5,
 		ClientMs:        20,
 		ChaosDurationMs: 12000, HealDurationMs: 6000, FinalDurationMs: 2000,
-		SyncDelayMaxMs: 20,
+		WriteDelayMaxMs: 8, SyncDelayMaxMs: 20,
 	}
 }
 
@@ -73,7 +77,7 @@ func QuietConfig() Config {
 	c := DefaultConfig()
 	c.DropProb, c.DupProb, c.SlowProb = 0, 0, 0
 	c.CrashProb, c.PartitionProb = 0, 0
-	c.OldTermKillProb, c.CrashDropProb = 0, 0
+	c.OldTermKillProb, c.VoteKillProb, c.CrashDropProb = 0, 0, 0
 	return c
 }
 
@@ -88,7 +92,9 @@ type Stats struct {
 	Proposed, Rejected, Acked                       int
 	Delivered, Dropped, Duplicated                  int
 	MaxTerm, MaxCommit                              uint64
-	NemesisKills                                    int
+	NemesisKills                                    int // leaders crashed after applying an entry of an earlier term
+	VoteKills                                       int // nodes crashed shortly after granting a vote
+	TornWrites                                      int // crashes that found a write in flight
 }
 
 // Add accumulates o into s.
@@ -105,6 +111,8 @@ func (s *Stats) Add(o Stats) {
 	s.Dropped += o.Dropped
 	s.Duplicated += o.Duplicated
 	s.NemesisKills += o.NemesisKills
+	s.VoteKills += o.VoteKills
+	s.TornWrites += o.TornWrites
 	if o.MaxTerm > s.MaxTerm {
 		s.MaxTerm = o.MaxTerm
 	}
@@ -159,6 +167,7 @@ type evKind uint8
 const (
 	evTick evKind = iota
 	evDeliver
+	evWrite
 	evSync
 	evChaos
 	evClient
@@ -173,6 +182,7 @@ type event struct {
 	gen       uint64
 	msg       raft.Message
 	cancelled bool
+	vote      bool // a kill caused by the vote nemesis
 }
 
 type eventHeap []*event
@@ -200,6 +210,7 @@ type simNode struct {
 	gen        uint64
 	restarts   int
 	core       *raft.Node
+	drv        *raft.Driver
 	disk       *simStorage
 	applied    uint64
 	lastRole   raft.Role
@@ -227,16 +238,19 @@ func keyOf(e raft.Entry) entryKey { return entryKey{e.Term, e.Type, string(e.Dat
 
 // Engine is the simulation. It is advanced with AdvanceTo.
 type Engine struct {
-	cfg    Config
-	seed   int64
-	now    int64
-	seq    uint64
-	q      eventHeap
-	faults raft.Faults
-	driver DriverBug
+	cfg     Config
+	seed    int64
+	now     int64
+	seq     uint64
+	q       eventHeap
+	faults  raft.Faults
+	dfaults raft.DriverFaults
+	lying   bool // the disks lie about durability
 
-	rng    *rand.Rand // the environment and the clients
-	netRng *rand.Rand // the network
+	rng     *rand.Rand // the environment and the clients
+	netRng  *rand.Rand // the network
+	diskRng *rand.Rand // write latency and torn writes
+	voteRng *rand.Rand // the vote nemesis
 
 	nodes   []*simNode
 	blocked map[[2]int]bool // directed links that drop everything
@@ -277,7 +291,8 @@ func newEngine(seed int64, cfg Config, opt Options) *Engine {
 	e := &Engine{
 		cfg: cfg, seed: seed,
 		faults:       cfg.Mutant.faults(),
-		driver:       cfg.Mutant.driver(),
+		dfaults:      cfg.Mutant.driverFaults(),
+		lying:        cfg.Mutant.lyingDisk(),
 		trace:        newTrace(opt.KeepTrace),
 		blocked:      map[[2]int]bool{},
 		clients:      true,
@@ -287,6 +302,8 @@ func newEngine(seed int64, cfg Config, opt Options) *Engine {
 	}
 	e.rng = e.stream("chaos")
 	e.netRng = e.stream("net")
+	e.diskRng = e.stream("disk")
+	e.voteRng = e.stream("votekill")
 
 	switch {
 	case cfg.MaxAppend > 0:
@@ -298,8 +315,8 @@ func newEngine(seed int64, cfg Config, opt Options) *Engine {
 	}
 
 	for i := 0; i < cfg.Nodes; i++ {
-		n := &simNode{id: i, up: true, disk: newStorage(), lastRole: raft.Follower}
-		n.core = raft.New(e.coreConfig(i, 0), n.disk.durable.hs, n.disk.durable.log[1:])
+		n := &simNode{id: i, up: true, disk: newStorage(e, i, e.lying), lastRole: raft.Follower}
+		e.boot(n, 0)
 		e.nodes = append(e.nodes, n)
 		e.pending[i] = map[uint64]proposal{}
 		e.push(&event{at: 1 + int64(e.rng.Intn(cfg.TickMs)), kind: evTick, node: i})
@@ -313,6 +330,22 @@ func (e *Engine) push(ev *event) {
 	e.seq++
 	ev.seq = e.seq
 	heap.Push(&e.q, ev)
+}
+
+// nodeIO is the node's side of the network and of the state machine.
+type nodeIO struct {
+	e *Engine
+	n *simNode
+}
+
+func (io nodeIO) Send(m raft.Message)  { io.e.send(io.n, m) }
+func (io nodeIO) Apply(ent raft.Entry) { io.e.apply(io.n, ent) }
+
+// boot starts a node's Raft core and driver from what is durable on its disk.
+func (e *Engine) boot(n *simNode, restarts int) {
+	n.core = raft.New(e.coreConfig(n.id, restarts), n.disk.durable.hs, n.disk.durable.log[1:])
+	io := nodeIO{e, n}
+	n.drv = raft.NewDriver(n.core, n.disk, io, io, e.dfaults)
 }
 
 func (e *Engine) fail(inv, format string, args ...any) {
@@ -345,8 +378,8 @@ func (e *Engine) handle(ev *event) {
 		if !n.up || n.gen != ev.gen {
 			return
 		}
-		n.core.Tick()
-		e.process(n)
+		n.drv.Tick()
+		e.observe(n)
 		e.push(&event{at: e.now + int64(e.cfg.TickMs), kind: evTick, node: ev.node, gen: ev.gen})
 	case evDeliver:
 		if ev.cancelled {
@@ -361,12 +394,18 @@ func (e *Engine) handle(ev *event) {
 		}
 		e.stats.Delivered++
 		e.trace.add(false, "t=%d deliver %s %d->%d term=%d", e.now, m.Type, m.From, m.To, m.Term)
-		to.core.Step(m)
-		e.process(to)
+		to.drv.Step(m)
+		e.observe(to)
+	case evWrite:
+		n := e.nodes[ev.node]
+		if n.up && n.gen == ev.gen {
+			n.disk.complete()
+			e.observe(n)
+		}
 	case evSync:
 		n := e.nodes[ev.node]
 		if n.up && n.gen == ev.gen {
-			n.disk.syncAll()
+			n.disk.syncHS()
 		}
 	case evChaos:
 		if !e.quiet {
@@ -376,7 +415,11 @@ func (e *Engine) handle(ev *event) {
 	case evKill:
 		n := e.nodes[ev.node]
 		if !e.quiet && n.up && n.gen == ev.gen {
-			e.stats.NemesisKills++
+			if ev.vote {
+				e.stats.VoteKills++
+			} else {
+				e.stats.NemesisKills++
+			}
 			e.crash(n)
 		}
 	case evClient:
@@ -387,57 +430,13 @@ func (e *Engine) handle(ev *event) {
 	}
 }
 
-// process carries out what a node asked for, in the order that safety requires:
-// persist, tell the node, send, apply.
-func (e *Engine) process(n *simNode) {
-	e.observe(n)
-	for e.failure == nil && n.core.HasReady() {
-		rd := n.core.Ready()
-		e.persist(n, rd)
-		if e.failure != nil {
-			return
-		}
-		for _, m := range rd.Messages {
-			e.send(n, m)
-		}
-		for _, ent := range rd.Committed {
-			e.apply(n, ent)
-			if e.failure != nil {
-				return
-			}
-		}
-	}
-}
-
-func (e *Engine) persist(n *simNode, rd raft.Ready) {
-	n.disk.save(rd)
-	if got := uint64(len(n.disk.vol.log) - 1); got != rd.StableTo {
-		e.fail("harness", "node %d: the saved log ends at %d but the Ready says %d", n.id, got, rd.StableTo)
-		return
-	}
-	switch e.driver {
-	case DriverAckBeforePersist:
-		// The planted bug: the node answers as if everything were durable, but the
-		// write only reaches the disk a little later.
-		e.scheduleSync(n)
-	case DriverVoteBeforePersist:
-		// The planted bug: entries are durable, but the term and vote only later.
-		n.disk.syncLog()
-		if rd.HardState != nil {
-			e.scheduleSync(n)
-		}
-	default:
-		n.disk.syncAll()
-	}
-	n.core.Advance(rd)
-}
-
-func (e *Engine) scheduleSync(n *simNode) {
-	d := 1 + int64(e.netRng.Intn(e.cfg.SyncDelayMaxMs))
-	e.push(&event{at: e.now + d, kind: evSync, node: n.id, gen: n.gen})
-}
-
 func (e *Engine) send(from *simNode, m raft.Message) {
+	if m.Type == raft.MsgRequestVoteResp && m.Granted && !e.quiet && e.cfg.VoteKillProb > 0 && e.voteRng.Float64() < e.cfg.VoteKillProb {
+		// The vote nemesis: crash a node just after it grants a vote, which is
+		// when a vote that is not yet durable can still be taken back.
+		at := e.now + 1 + int64(e.voteRng.Intn(e.cfg.VoteKillMaxMs))
+		e.push(&event{at: at, kind: evKill, node: from.id, gen: from.gen, vote: true})
+	}
 	if !e.quiet {
 		if e.blocked[[2]int{from.id, int(m.To)}] || e.netRng.Float64() < e.cfg.DropProb {
 			e.stats.Dropped++
@@ -564,14 +563,14 @@ func (e *Engine) clientStep() {
 	e.nextCmd++
 	data := make([]byte, 8)
 	binary.BigEndian.PutUint64(data, e.nextCmd)
-	idx, term, ok := target.core.Propose(data)
+	idx, term, ok := target.drv.Propose(data)
 	if !ok {
 		e.stats.Rejected++
 		return
 	}
 	e.pending[target.id][idx] = proposal{term: term, data: string(data)}
 	e.stats.Proposed++
-	e.process(target)
+	e.observe(target)
 }
 
 func (e *Engine) chaos() {
@@ -619,7 +618,7 @@ func (e *Engine) restart(n *simNode) {
 	n.up = true
 	n.restarts++
 	n.applied = 0
-	n.core = raft.New(e.coreConfig(n.id, n.restarts), n.disk.durable.hs, n.disk.durable.log[1:])
+	e.boot(n, n.restarts)
 	n.lastRole, n.lastTerm = raft.Follower, n.core.Term()
 	e.stats.Restarts++
 	e.trace.add(true, "t=%d node %d restarts in term %d with a log of %d entries", e.now, n.id, n.core.Term(), n.core.LastIndex())
