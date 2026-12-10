@@ -2,6 +2,7 @@ package linz
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -138,5 +139,12 @@ func TestMemoisationKeepsAWideHistoryTractable(t *testing.T) {
 	res := Check(register, ops, 1_000_000)
 	if res.OK || res.GaveUp {
 		t.Fatalf("expected a definite no within the budget: %+v", res)
+	}
+}
+
+func TestFailureNamesTheOperationsItCouldNotPlace(t *testing.T) {
+	res := Check(register, []Op{w(1, 1, 2, 5), r(2, 3, 4, 0)}, 0)
+	if res.OK || !strings.Contains(res.Msg, "could not place") || !strings.Contains(res.Msg, "r->0") {
+		t.Fatalf("the message should name the read that could not be placed: %q", res.Msg)
 	}
 }

@@ -162,3 +162,46 @@ func TestCatalogSimIsDeterministic(t *testing.T) {
 		}
 	}
 }
+
+// Without collision puts, the only way to bring back a deleted or published ID is
+// a delayed or duplicated copy of its owner's own request. The finished-ID rule
+// and idempotent puts exist for exactly this, so the simulator must catch a
+// machine that lacks them by this path alone.
+func TestCatalogDelayedDuplicateBugsAreCaughtWithoutCollisions(t *testing.T) {
+	limit := envInt("RAFT_MUTANT_SEEDS", 3000)
+	for _, m := range []Mutant{MutNoFinishedIDs, MutNonIdempotentPut} {
+		m := m
+		t.Run(m.String(), func(t *testing.T) {
+			cfg := m.RunConfig()
+			cfg.CatNoCollisions = true
+			for seed := int64(1); seed <= int64(limit); seed++ {
+				res := Run(seed, cfg, Options{})
+				if res.Err == nil {
+					continue
+				}
+				var v *Violation
+				if errors.As(res.Err, &v) && v.Inv == "R4" {
+					t.Logf("caught at seed %d: %s", seed, firstLine(v.Msg))
+					return
+				}
+				t.Fatalf("seed %d failed for a reason other than R4: %v", seed, res.Err)
+			}
+			t.Fatalf("mutant %s was NOT caught in %d seeds without collisions", m, limit)
+		})
+	}
+}
+
+// The control for the test above: the correct stack passes the same environment.
+func TestCatalogSeedsWithoutCollisions(t *testing.T) {
+	n := envInt("CAT_SEEDS", 100)
+	if testing.Short() && os.Getenv("CAT_SEEDS") == "" {
+		n = 20
+	}
+	cfg := DefaultCatalogConfig()
+	cfg.CatNoCollisions = true
+	for seed := int64(1); seed <= int64(n); seed++ {
+		if res := Run(seed, cfg, Options{}); res.Err != nil {
+			t.Fatalf("%v\nreplay it with: dedup simulate-raft --catalog --no-collisions --seed %d --trace", res.Err, seed)
+		}
+	}
+}
