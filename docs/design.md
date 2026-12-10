@@ -346,3 +346,25 @@ Environment: the Raft simulator with the shared driver, an asynchronous disk (a 
 5. `stale-advance` not caught in 5,000 seeds: **held, so the prediction was right and the simulator had a blind spot.** The end-to-end checks never saw the bug, and only a unit test covered the fix. D1 closes that: caught at seed 160, and silent on the correct core for 3,000 seeds at 3 and 5 nodes (both D1 predictions held).
 
 **Limits.** `send-before-persist` is caught as a liveness failure (L1), not a safety violation, as `ack-before-persist` was in stage 1. `lying-disk` models only the term and vote becoming durable late; a disk that lies about log entries is covered by `send-before-persist` from the node's point of view but is not modeled separately. The disk keeps one write in flight, completes in order and never reorders or corrupts records mid-log, and total disk loss is still not modeled. The driver keeps one write in flight and cuts nothing while it waits, which costs throughput that a real node may want back by pipelining. The mutant test now runs all nine bugs under `-short`, which raised `go test -short -race` for these two packages from about 23 s to about 63 s on the machine used here.
+
+## Phase 4, Stage 2a-2: catalog state machine, client, linearizability
+
+### Design decisions
+
+- **`internal/catalog`** is a deterministic state machine: `pending` and `published` maps, a `finished` set, and an **expiry watermark** (`expiredThrough`, the highest `ExpireAndRead` cutoff applied so far). It never reads a clock; times arrive inside commands.
+- **The watermark is a fix to the design in the handoff brief.** With only a finished set, a delayed duplicate of `ExpireAndRead` could expire a record that was created after the first application, and a delayed `PutPending` for a backup that GC has already expired would be accepted, leaving a pending record GC believes it has dealt with. Now a `PutPending` with `Created <= expiredThrough` is refused (`ErrFinished`), every pending record has `Created > expiredThrough`, and a repeated `ExpireAndRead` is a no-op.
+- **Commands are idempotent; there is no session table.** A retried command commits more than once. Apart from the response, every repeat changes nothing (this is what `TestRepeatedCommands`, `TestDelayedDuplicateDoesNotResurrectADeletedSnapshot` and the watermark test check).
+- **Repeat responses are not trusted.** The response to a repeat can differ from the first (a repeated `DeleteSnapshot` says not-found). `Command.Req` identifies a client request, and Apply ignores it. In the simulator, the ground truth of the log order says which application of a request was the first. A write response from the first application is checked as a determinate response. A write response from a repeat is treated as unknown: the operation took effect, but its result is not checked. A read response is always checked, since any application of a read is a valid linearization point. This is a simulator-side rule; a real client cannot see it, which is the price of having no sessions.
+- **The checker (`internal/linz`)** is a depth-first search memoised on (set of operations placed, model state). An unknown write is optional: it may take effect at any time after its call, or never. It is unit-tested on the classic non-linearizable histories first.
+- **Clients are outside the Raft group.** A client sends each request as a message over a lossy, delaying, duplicating network, so a delayed request can reach a node long after the client moved on. Clients can reach every up node, partitioned or not, which is what lets a deposed leader serve a client. A client retries on a timeout and gives up at an overall deadline.
+- **Reads go through the log.** A leader replies only when the entry it appended is applied at that node in its own term.
+
+### Predictions (written before the simulator code exists)
+
+1. **Correct stack, 3 and 5 nodes, 3,000 seeds each: zero violations** of R1 to R5, L1, D1, the new C1 (replicas agree on state) and R4 (linearizability). Confidence 45%. I expect the first run to fail on a bug in the harness or the model more than in the product (60%); if it fails I will diagnose from the trace before changing anything.
+2. **`reply-on-append`** (the leader replies when it appends, before commit) is caught by R4 within 500 seeds (80%).
+3. **`stale-read`** (a leader answers a read from local state without going through the log) is caught by R4 within 3,000 seeds (70%). It needs a deposed leader that clients can still reach, plus a write that committed on the other side.
+4. **`non-idempotent-put`** is caught within 3,000 seeds (65%). It needs a repeated `PutPending` to commit after a `Promote`.
+5. **`no-finished-ids`** is caught within 3,000 seeds (55%): the weakest of the four, because it needs a repeated `PutPending` to commit after the snapshot was deleted.
+6. **The checker never gives up** (budget 1,000,000 steps per history) in 3,000 seeds (60%). If it does, I will lower the operation rate before raising the budget, and I will report how many seeds gave up.
+
