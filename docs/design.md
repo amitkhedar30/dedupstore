@@ -346,3 +346,84 @@ Environment: the Raft simulator with the shared driver, an asynchronous disk (a 
 5. `stale-advance` not caught in 5,000 seeds: **held, so the prediction was right and the simulator had a blind spot.** The end-to-end checks never saw the bug, and only a unit test covered the fix. D1 closes that: caught at seed 160, and silent on the correct core for 3,000 seeds at 3 and 5 nodes (both D1 predictions held).
 
 **Limits.** `send-before-persist` is caught as a liveness failure (L1), not a safety violation, as `ack-before-persist` was in stage 1. `lying-disk` models only the term and vote becoming durable late; a disk that lies about log entries is covered by `send-before-persist` from the node's point of view but is not modeled separately. The disk keeps one write in flight, completes in order and never reorders or corrupts records mid-log, and total disk loss is still not modeled. The driver keeps one write in flight and cuts nothing while it waits, which costs throughput that a real node may want back by pipelining. The mutant test now runs all nine bugs under `-short`, which raised `go test -short -race` for these two packages from about 23 s to about 63 s on the machine used here.
+
+## Phase 4, Stage 2a-2: catalog state machine, client, linearizability
+
+### Design decisions
+
+- **`internal/catalog`** is a deterministic state machine: `pending` and `published` maps, a `finished` set, and an **expiry watermark** (`expiredThrough`, the highest `ExpireAndRead` cutoff applied so far). It never reads a clock; times arrive inside commands.
+- **The watermark is a fix to the design in the handoff brief.** With only a finished set, a delayed duplicate of `ExpireAndRead` could expire a record that was created after the first application, and a delayed `PutPending` for a backup that GC has already expired would be accepted, leaving a pending record GC believes it has dealt with. Now a `PutPending` with `Created <= expiredThrough` is refused (`ErrFinished`), every pending record has `Created > expiredThrough`, and a repeated `ExpireAndRead` is a no-op.
+- **Commands are idempotent; there is no session table.** A retried command commits more than once. Apart from the response, every repeat changes nothing (this is what `TestRepeatedCommands`, `TestDelayedDuplicateDoesNotResurrectADeletedSnapshot` and the watermark test check).
+- **Repeat responses are not trusted.** The response to a repeat can differ from the first (a repeated `DeleteSnapshot` says not-found). `Command.Req` identifies a client request, and Apply ignores it. In the simulator, the ground truth of the log order says which application of a request was the first. A write response from the first application is checked as a determinate response. A write response from a repeat is treated as unknown: the operation took effect, but its result is not checked. A read response is always checked, since any application of a read is a valid linearization point. This is a simulator-side rule; a real client cannot see it, which is the price of having no sessions.
+- **The checker (`internal/linz`)** is a depth-first search memoised on (set of operations placed, model state). An unknown write is optional: it may take effect at any time after its call, or never. It is unit-tested on the classic non-linearizable histories first.
+- **Clients are outside the Raft group.** A client sends each request as a message over a lossy, delaying, duplicating network, so a delayed request can reach a node long after the client moved on. Clients can reach every up node, partitioned or not, which is what lets a deposed leader serve a client. A client retries on a timeout and gives up at an overall deadline.
+- **Reads go through the log.** A leader replies only when the entry it appended is applied at that node in its own term.
+
+### Predictions (written before the simulator code exists)
+
+1. **Correct stack, 3 and 5 nodes, 3,000 seeds each: zero violations** of R1 to R5, L1, D1, the new C1 (replicas agree on state) and R4 (linearizability). Confidence 45%. I expect the first run to fail on a bug in the harness or the model more than in the product (60%); if it fails I will diagnose from the trace before changing anything.
+2. **`reply-on-append`** (the leader replies when it appends, before commit) is caught by R4 within 500 seeds (80%).
+3. **`stale-read`** (a leader answers a read from local state without going through the log) is caught by R4 within 3,000 seeds (70%). It needs a deposed leader that clients can still reach, plus a write that committed on the other side.
+4. **`non-idempotent-put`** is caught within 3,000 seeds (65%). It needs a repeated `PutPending` to commit after a `Promote`.
+5. **`no-finished-ids`** is caught within 3,000 seeds (55%): the weakest of the four, because it needs a repeated `PutPending` to commit after the snapshot was deleted.
+6. **The checker never gives up** (budget 1,000,000 steps per history) in 3,000 seeds (60%). If it does, I will lower the operation rate before raising the budget, and I will report how many seeds gave up.
+
+
+### Follow-up experiment: can the simulator catch a delayed duplicate on its own?
+
+First results (details in the Results section below): the four catalog bugs were all caught, earlier than predicted. `no-finished-ids` and `non-idempotent-put` were both caught at seed 1 on the same operation, and it was not a delayed duplicate. It was one of my own **collision puts** (a client putting an ID that another client had already published and deleted), which a correct machine refuses and these two bugs accept. That is a real detection of the bug class, but not the path the finished-ID mechanism was designed for, which is a delayed copy of the owner's own request landing after the snapshot was deleted.
+
+To test the designed path alone, the simulator gets a switch (`CatNoCollisions`, CLI `--no-collisions`) that stops clients from putting each other's IDs. Then the only way to bring back a deleted or published ID is a delayed or duplicated request of its owner.
+
+Predictions, written before running:
+
+6. **`no-finished-ids` without collisions is caught within 3,000 seeds** (70%). Rough estimate: about 0.2% of puts are followed by a copy delayed past the owner's put, promote and delete, so about 120 chances in 3,000 runs, and about a third of them must then be seen by a read.
+7. **`non-idempotent-put` without collisions is caught within 3,000 seeds** (85%). It does not need the delete, only a delayed copy landing after the promote.
+8. If either is **not** caught, the client network is too gentle to test the designed path, and the gap goes into the limits section instead of being tuned away.
+
+### Results
+
+Environment: the Raft simulator of stage 2a-1 (3 or 5 nodes, crashes with torn writes, partitions, loss, duplication, reordering) with a replicated catalog on top, 3 clients behind a separate client network (5% loss, 10% duplication, 10% of messages delayed by up to 1,500 ms), retry after 300 ms, give up after 1,500 ms, `ExpireAndRead` cutoff 1,500 ms behind the clock. These parameters were fixed before the first run and have not been changed since. Invariants: R1 to R3, R5, L1, D1 as before, plus **C1** (replicas that applied the same index hold the same catalog) and **R4** (the history the clients saw is linearizable against `catalog.Machine`).
+
+**Correct stack, no violations.** Seeds 1 to 3,000 at 3 nodes and 1 to 3,000 at 5 nodes, 0 violations and 0 checker give-ups at the final budget. 3 nodes: 181,933 client operations, 30,514 writes of unknown outcome, 12,373 responses that came from a repeat, 70,553 duplicated client messages, histories up to 106 operations. 5 nodes: 182,458 operations, 29,565 unknown, 12,060 repeat responses. Control for the next table: seeds 1 to 3,000 at 3 nodes with collision puts switched off, also 0 violations.
+
+**Planted catalog bugs** (3 nodes, 3,000 seeds each, `--keep-going`):
+
+| Planted bug | First seed | Seeds failing | Caught by |
+|---|---:|---:|---|
+| `reply-on-append` | 2 | 2,156 | R4 |
+| `non-idempotent-put` | 1 | 2,784 | R4 |
+| `no-finished-ids` | 1 | 1,858 | R4 |
+| `stale-read` | 11 | 73 | R4 |
+| `no-finished-ids`, collisions off | 3 | 532 | R4 |
+| `non-idempotent-put`, collisions off | 1 | 1,283 | R4 |
+
+With collisions off, a trace of seed 3 shows the designed path: a client's `PutPending(s8)` gave up, its `Abort(s8)` was confirmed, and a later `List()` showed `s8` pending, because a delayed copy of the original put landed after the abort and a machine without finished IDs accepted it.
+
+**Predictions against outcomes.**
+
+1. Correct stack, zero violations: **held**, after one harness bug. The first run panicked because the final read used a client index that does not exist; the failure was in my harness, not the product, as predicted (60%).
+2. `reply-on-append` within 500 seeds: **held** (seed 2).
+3. `stale-read` within 3,000 seeds: **held** (seed 11), but it is the weakest detection at 73 of 3,000 seeds (2.4%). It needs a deposed leader that a client can still reach, a committed write on the other side, and a read at the wrong moment.
+4. `non-idempotent-put` within 3,000 seeds: **held**, much earlier than predicted.
+5. `no-finished-ids` within 3,000 seeds: **held**, but not by the path I predicted. It was caught at seed 1 by my own collision puts (a second client putting an ID that had been published and deleted), not by a delayed duplicate. That is a real detection of the bug class, so I added the no-collisions experiment below.
+6. The checker never gives up at a 1,000,000-step budget: **missed.** One 3-node history (seed 1281: 40 operations, 18 of them unknown) used up the budget. With 300,000,000 steps it finished in about 8 seconds and **is linearizable**, so it was a hard history and not a hidden bug. **Deviation from what I wrote:** I said I would lower the operation rate before raising the budget. I raised the budget (to 50,000,000) instead, because lowering the rate changes every history and weakens what is checked, while a larger budget changes nothing about the histories. I also made the search try required operations before unknown ones and cache the state key; together they cut that seed from 7.9 s to 6.4 s, so the budget did most of the work. After the change: 0 give-ups in 6,000 seeds.
+7. `no-finished-ids` without collisions caught within 3,000 seeds: **held** (532 seeds, first at seed 3). 8. `non-idempotent-put` without collisions: **held** (1,283 seeds). My rough rate estimate (about 40 failing seeds) was off by more than a factor of 10: delayed duplicates are far more common in this setup than I estimated, so the estimate should not be reused.
+
+### Findings and changes made along the way
+
+- **Design fix (found while writing the simulator):** the finished set alone did not protect against a delayed duplicate `ExpireAndRead` or a delayed `PutPending` for an already-expired backup. The expiry watermark fixes both (see Design decisions). Unit tests cover it; the simulator does not yet have a mutant for it, because a put would have to arrive more than the TTL late, which the current delays rarely produce.
+- **`replay:` line bug:** the line printed by `simulate-raft` did not repeat `--mutant`, so replaying a failing mutant seed ran a different configuration. It now repeats `--mutant`, `--untuned`, `--catalog` and `--no-collisions`. This broke rule 4 before today, for every mutant.
+- **Checker diagnostics:** a failure now names the operations the search could not place, which is how the collision and duplicate paths above were identified.
+
+### Limits
+
+- **The workload follows the protocol.** A client promotes or aborts an ID only after its put was confirmed, and deletes only after a confirmed promote. A repeat of a command that failed the first time could otherwise succeed later and change state the model does not know about. A client that promotes an ID it never put is not covered.
+- **Repeat responses are not checked.** A write response is checked only if it came from the first application of the request (the simulator knows this from the log order; a real client does not). A bug that makes a repeat return the wrong answer would not be caught. This is the price of idempotent commands without sessions.
+- **Clients are never partitioned from nodes**, and the client network parameters are deliberately harsh. They are not a measurement of any real network.
+- **The leader-targeted Raft nemesis is inactive in catalog mode** (`NemesisKills` is 0). The Raft core is covered by the other mode; this mode tests the catalog layer on top of it.
+- **About 16% of operations end with an unknown outcome**, which is what makes the search expensive. Unknown writes are the weakest evidence: they may or may not have happened, so they can only explain a read, never contradict one.
+- **Reads go through the log**, so every read costs a commit. ReadIndex is not implemented; `stale-read` is caught only because it skips the log.
+- **The finished set, the watermark and `Command.Req` are never trimmed.** The finished set grows forever; `Req` exists only so tests can tell a first application from a repeat and is not part of the protocol.
+- **Cost:** `go test -short -race` for the Raft packages grew from about 63 s to about 77 s.
+- **Not verified here:** `cmd/dedup` and the packages that need gRPC could not be built in this environment. `simulate-raft` was compiled and run standalone, but the full `go build ./...` is still to be run on your machine.
