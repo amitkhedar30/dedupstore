@@ -227,7 +227,9 @@ func (r *Repo) Backup(srcDir string) (string, Stats, error) {
 
 	id, err := r.publish(snap)
 	if err != nil {
-		return "", st, err
+		// On ErrOutcomeUnknown the ID comes back with the error, so the caller can
+		// look for that snapshot in the list. For every other error it is empty.
+		return id, st, err
 	}
 	return id, st, nil
 }
@@ -237,8 +239,13 @@ func (r *Repo) Backup(srcDir string) (string, Stats, error) {
 // If the catalog cannot say whether the promote happened (ErrOutcomeUnknown), the
 // pending record is left alone: removing it could not make the outcome any
 // clearer, and leaving it only means garbage collection expires it later, which
-// is always safe. The error is returned as it is, so the caller can tell the user
-// to look at the list of snapshots.
+// is always safe. The error wraps ErrOutcomeUnknown and comes back with the
+// snapshot ID, so the caller can tell the user which snapshot to look for.
+//
+// A backup therefore has three results: published (nil error), not published
+// (any other error), and unknown (ErrOutcomeUnknown). A snapshot that was
+// reported unknown and turns out to be published is complete and valid: the
+// chunks were pinned before the promote was sent.
 func (r *Repo) publish(snap *manifest.Snapshot) (string, error) {
 	if r.BeforePending != nil {
 		r.BeforePending()
@@ -254,7 +261,13 @@ func (r *Repo) publish(snap *manifest.Snapshot) (string, error) {
 		}
 	}()
 	if err := r.cat.PutPending(snap); err != nil {
-		finished = errors.Is(err, ErrOutcomeUnknown)
+		if errors.Is(err, ErrOutcomeUnknown) {
+			// The record may exist, but the promote was never sent, so it can only
+			// ever be expired, never published: report "not published".
+			finished = true
+			// Not %w: the caller must not read this as "unknown".
+			return "", fmt.Errorf("backup: the catalog did not confirm the pending record, so nothing was published: %v", err)
+		}
 		return "", err
 	}
 	if r.AfterPending != nil {
@@ -275,6 +288,9 @@ func (r *Repo) publish(snap *manifest.Snapshot) (string, error) {
 	if err != nil {
 		if published {
 			return "", fmt.Errorf("backup: snapshot %s was published, but syncing the directories failed: %w", snap.ID, err)
+		}
+		if errors.Is(err, ErrOutcomeUnknown) {
+			return snap.ID, fmt.Errorf("backup: snapshot %s may or may not have been published: %w", snap.ID, err)
 		}
 		return "", err
 	}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -173,6 +174,11 @@ func runBackup(repo *backup.Repo, src string) error {
 	id, st, err := repo.Backup(src)
 	if showProgress {
 		fmt.Fprint(os.Stderr, "\r\033[K") // clear the progress line
+	}
+	if errors.Is(err, backup.ErrOutcomeUnknown) {
+		// Neither "published" nor "not published": the metadata service did not
+		// answer in time. Say so, and say how to find out.
+		return fmt.Errorf("%w\nThe backup may or may not have been published. Run `dedup list` to see whether snapshot %s is there; if it is not, run the backup again (stored data is not rewritten)", err, id)
 	}
 	if err != nil {
 		return err
