@@ -16,6 +16,7 @@ import (
 	"math/rand"
 	"sort"
 
+	"github.com/amitkhedar30/dedupstore/internal/catalog"
 	"github.com/amitkhedar30/dedupstore/internal/raft"
 )
 
@@ -54,6 +55,26 @@ type Config struct {
 	WriteDelayMaxMs int // a write takes between 1 and this many ms to become durable
 	SyncDelayMaxMs  int // the lying disk's hard state becomes durable this late, at most
 
+	// Catalog mode: clients run a replicated catalog on top of the Raft group, and
+	// the history they see is checked for linearizability. The client network is
+	// separate from the Raft network, and deliberately messier, so that delayed
+	// copies of a request reach a node long after the client has moved on.
+	Catalog        bool
+	CatClients     int
+	CatRetryMs     int
+	CatDeadlineMs  int
+	CatExpireTTLMs int
+	CatDropProb    float64
+	CatDupProb     float64
+	CatSlowProb    float64
+	CatSlowMaxMs   int
+	CatBudget      int // search steps the linearizability checker may use per history
+
+	// CatNoCollisions stops clients from putting an ID that another client owns.
+	// Without collisions, the only way to bring back a deleted or published ID is a
+	// delayed copy of the owner's own request.
+	CatNoCollisions bool
+
 	Mutant Mutant
 }
 
@@ -70,6 +91,19 @@ func DefaultConfig() Config {
 		ChaosDurationMs: 12000, HealDurationMs: 6000, FinalDurationMs: 2000,
 		WriteDelayMaxMs: 8, SyncDelayMaxMs: 20,
 	}
+}
+
+// DefaultCatalogConfig is DefaultConfig with the catalog workload switched on.
+func DefaultCatalogConfig() Config {
+	c := DefaultConfig()
+	c.Catalog = true
+	c.CatClients = 3
+	c.CatRetryMs = 300
+	c.CatDeadlineMs = 1500
+	c.CatExpireTTLMs = 1500
+	c.CatDropProb, c.CatDupProb, c.CatSlowProb, c.CatSlowMaxMs = 0.05, 0.10, 0.10, 1500
+	c.CatBudget = 50_000_000
+	return c
 }
 
 // QuietConfig has no faults at all.
@@ -95,6 +129,13 @@ type Stats struct {
 	NemesisKills                                    int // leaders crashed after applying an entry of an earlier term
 	VoteKills                                       int // nodes crashed shortly after granting a vote
 	TornWrites                                      int // crashes that found a write in flight
+
+	// Catalog mode.
+	CatOps, CatUnknown, CatRepeatReplies int
+	CatDropped, CatDuplicated            int
+	CatStaleServed                       int // reads a deposed or current leader answered without the log (stale-read only)
+	CatGaveUp                            int // histories the checker could not finish within its budget
+	CatMaxHistory                        int
 }
 
 // Add accumulates o into s.
@@ -113,6 +154,16 @@ func (s *Stats) Add(o Stats) {
 	s.NemesisKills += o.NemesisKills
 	s.VoteKills += o.VoteKills
 	s.TornWrites += o.TornWrites
+	s.CatOps += o.CatOps
+	s.CatUnknown += o.CatUnknown
+	s.CatRepeatReplies += o.CatRepeatReplies
+	s.CatDropped += o.CatDropped
+	s.CatDuplicated += o.CatDuplicated
+	s.CatStaleServed += o.CatStaleServed
+	s.CatGaveUp += o.CatGaveUp
+	if o.CatMaxHistory > s.CatMaxHistory {
+		s.CatMaxHistory = o.CatMaxHistory
+	}
 	if o.MaxTerm > s.MaxTerm {
 		s.MaxTerm = o.MaxTerm
 	}
@@ -172,6 +223,8 @@ const (
 	evChaos
 	evClient
 	evKill
+	evReq  // catalog mode: a client request reaches a node
+	evResp // catalog mode: a reply reaches a client
 )
 
 type event struct {
@@ -183,6 +236,8 @@ type event struct {
 	msg       raft.Message
 	cancelled bool
 	vote      bool // a kill caused by the vote nemesis
+	op        *catOp
+	resp      *catResp
 }
 
 type eventHeap []*event
@@ -212,6 +267,7 @@ type simNode struct {
 	core       *raft.Node
 	drv        *raft.Driver
 	disk       *simStorage
+	cat        *catalog.Machine // catalog mode: this node's copy of the state machine
 	applied    uint64
 	lastRole   raft.Role
 	lastTerm   uint64
@@ -266,6 +322,8 @@ type Engine struct {
 	pending      map[int]map[uint64]proposal
 	acked        []ack
 
+	cs *catSim // nil unless Config.Catalog
+
 	failure   *Violation
 	stats     Stats
 	maxAppend int
@@ -314,6 +372,9 @@ func newEngine(seed int64, cfg Config, opt Options) *Engine {
 		e.maxAppend = []int{1, 2, 4, 0}[e.stream("maxappend").Intn(4)]
 	}
 
+	if cfg.Catalog {
+		e.cs = newCatSim(e)
+	}
 	for i := 0; i < cfg.Nodes; i++ {
 		n := &simNode{id: i, up: true, disk: newStorage(e, i, e.lying), lastRole: raft.Follower}
 		e.boot(n, 0)
@@ -346,6 +407,9 @@ func (e *Engine) boot(n *simNode, restarts int) {
 	n.core = raft.New(e.coreConfig(n.id, restarts), n.disk.durable.hs, n.disk.durable.log[1:])
 	io := nodeIO{e, n}
 	n.drv = raft.NewDriver(n.core, n.disk, io, io, e.dfaults)
+	if e.cs != nil {
+		n.cat = catalog.New(e.cs.faults) // a restarted node replays its log from index 1
+	}
 }
 
 func (e *Engine) fail(inv, format string, args ...any) {
@@ -422,9 +486,17 @@ func (e *Engine) handle(ev *event) {
 			}
 			e.crash(n)
 		}
+	case evReq:
+		e.catRequest(ev)
+	case evResp:
+		e.catResponse(ev)
 	case evClient:
 		if e.clients && !e.quiet {
-			e.clientStep()
+			if e.cs != nil {
+				e.catStep()
+			} else {
+				e.clientStep()
+			}
 		}
 		e.push(&event{at: e.now + int64(e.cfg.ClientMs), kind: evClient})
 	}
@@ -478,6 +550,9 @@ func (e *Engine) apply(n *simNode, ent raft.Entry) {
 		if ent.Index > e.stats.MaxCommit {
 			e.stats.MaxCommit = ent.Index
 		}
+	}
+	if e.cs != nil {
+		e.catApply(n, ent)
 	}
 	if p, ok := e.pending[n.id][ent.Index]; ok {
 		if !e.quiet && n.up && n.core.Role() == raft.Leader && ent.Term < n.core.Term() && n.rolledTerm != n.core.Term() {
@@ -633,6 +708,9 @@ func (e *Engine) crash(n *simNode) {
 		}
 	}
 	e.pending[n.id] = map[uint64]proposal{}
+	if e.cs != nil {
+		e.cs.pending[n.id] = map[uint64]catProp{}
+	}
 	e.stats.Crashes++
 	e.trace.add(true, "t=%d node %d crashes (its durable log ends at %d)", e.now, n.id, len(n.disk.durable.log)-1)
 }

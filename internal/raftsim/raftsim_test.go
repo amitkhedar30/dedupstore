@@ -114,3 +114,51 @@ func TestMutantsAreCaught(t *testing.T) {
 		})
 	}
 }
+
+// The replicated catalog on top of the Raft group: clients behind a lossy,
+// duplicating network, and the history they see checked for linearizability.
+func TestCatalogSeeds(t *testing.T) {
+	n := envInt("CAT_SEEDS", 200)
+	if testing.Short() && os.Getenv("CAT_SEEDS") == "" {
+		n = 30
+	}
+	start := int64(envInt("CAT_START", 1))
+	for _, nodes := range []int{3, 5} {
+		cfg := DefaultCatalogConfig()
+		cfg.Nodes = nodes
+		var total Stats
+		for seed := start; seed < start+int64(n); seed++ {
+			res := Run(seed, cfg, Options{})
+			if res.Err != nil {
+				t.Fatalf("%d nodes: %v\nreplay it with: ./bin/dedup simulate-raft --catalog --nodes %d --seed %d --trace", nodes, res.Err, nodes, seed)
+			}
+			total.Add(res.Stats)
+		}
+		t.Logf("%d nodes, %d seeds: %+v", nodes, n, total)
+		if n >= 30 {
+			switch {
+			case total.CatOps < 20*n:
+				t.Fatalf("clients completed only %d operations in %d runs", total.CatOps, n)
+			case total.CatUnknown == 0:
+				t.Fatal("no write ever had an unknown outcome, so the indeterminate path was never exercised")
+			case total.CatRepeatReplies == 0:
+				t.Fatal("no client ever got the response to a repeated request")
+			case total.CatDuplicated == 0 || total.CatDropped == 0:
+				t.Fatal("the client network never lost or duplicated a message")
+			case total.CatGaveUp > 0:
+				t.Fatalf("the linearizability checker gave up on %d histories; lower the operation rate or raise the budget", total.CatGaveUp)
+			}
+		}
+	}
+}
+
+func TestCatalogSimIsDeterministic(t *testing.T) {
+	cfg := DefaultCatalogConfig()
+	for seed := int64(1); seed <= 6; seed++ {
+		a := Run(seed, cfg, Options{KeepTrace: true})
+		b := Run(seed, cfg, Options{KeepTrace: true})
+		if a.Digest != b.Digest || (a.Err == nil) != (b.Err == nil) {
+			t.Fatalf("catalog seed %d is not deterministic", seed)
+		}
+	}
+}

@@ -238,6 +238,9 @@ type Machine struct {
 	expiredThrough int64
 
 	faults Faults
+
+	key   string // cached result of Key, valid while keyOK
+	keyOK bool
 }
 
 // New returns an empty catalog.
@@ -284,6 +287,9 @@ func (m *Machine) finish(id string) {
 //	Delete      the first removes and finishes the ID; a repeat is ErrNotFound.
 //	ExpireAndRead  idempotent in its effect; a repeat expires nothing new.
 func (m *Machine) Apply(c Command) Result {
+	if !c.Op.IsRead() {
+		m.keyOK = false
+	}
 	switch c.Op {
 	case OpPutPending:
 		if m.faults.NonIdempotentPut {
@@ -390,6 +396,9 @@ func (m *Machine) list() Result {
 // Key is a canonical description of the whole state, for comparing replicas and
 // for memoising the linearizability search.
 func (m *Machine) Key() string {
+	if m.keyOK {
+		return m.key
+	}
 	var b strings.Builder
 	b.WriteString("P")
 	for _, s := range m.list().Pending {
@@ -409,5 +418,6 @@ func (m *Machine) Key() string {
 	for _, id := range fin {
 		b.WriteString("|" + id)
 	}
-	return b.String()
+	m.key, m.keyOK = b.String(), true
+	return m.key
 }

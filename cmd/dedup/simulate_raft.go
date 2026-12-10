@@ -13,13 +13,19 @@ import (
 // runSimulateRaft implements:
 //
 //	dedup simulate-raft [--seeds N] [--start S] [--nodes 3|5] [--mutant NAME]
+//	                    [--catalog [--no-collisions]] [--untuned]
 //	                    [--keep-going] [--seed S [--trace]]
+//
+// --catalog runs the replicated catalog and checks the clients' history for
+// linearizability. The catalog mutants (stale-read, no-finished-ids,
+// reply-on-append, non-idempotent-put) switch it on by themselves.
 func runSimulateRaft(args []string) error {
 	seeds, start, nodes := 1000, int64(1), 3
 	var single int64
 	hasSingle, trace, keepGoing := false, false, false
 	mutName := ""
 	untuned := false
+	catalog, noCollisions := false, false
 
 	value := func(i *int) (string, error) {
 		if *i+1 >= len(args) {
@@ -78,6 +84,10 @@ func runSimulateRaft(args []string) error {
 			mutName = v
 		case "--untuned":
 			untuned = true
+		case "--catalog":
+			catalog = true
+		case "--no-collisions":
+			noCollisions = true
 		case "--trace":
 			trace = true
 		case "--keep-going":
@@ -88,18 +98,26 @@ func runSimulateRaft(args []string) error {
 	}
 
 	cfg := raftsim.DefaultConfig()
+	if catalog {
+		cfg = raftsim.DefaultCatalogConfig()
+	}
 	if mutName != "" {
 		m, err := raftsim.ParseMutant(mutName)
 		if err != nil {
 			return err
 		}
 		if untuned {
-			cfg.Mutant = m // the default environment, without the per-mutant tuning
+			// the default environment, without the per-mutant tuning
+			if m.IsCatalog() {
+				cfg = raftsim.DefaultCatalogConfig()
+			}
+			cfg.Mutant = m
 		} else {
 			cfg = m.RunConfig()
 		}
 	}
 	cfg.Nodes = nodes
+	cfg.CatNoCollisions = noCollisions
 
 	if hasSingle {
 		res := raftsim.Run(single, cfg, raftsim.Options{KeepTrace: trace})
@@ -162,7 +180,20 @@ func runSimulateRaft(args []string) error {
 	if firstErr != nil {
 		fmt.Printf("first failure: %v\n", firstErr)
 		fmt.Printf("failing seeds: %v\n", failing)
-		fmt.Printf("replay: dedup simulate-raft --nodes %d --seed %d --trace\n", nodes, failing[0])
+		replay := fmt.Sprintf("dedup simulate-raft --nodes %d", nodes)
+		if mutName != "" {
+			replay += " --mutant " + mutName
+		}
+		if untuned {
+			replay += " --untuned"
+		}
+		if catalog {
+			replay += " --catalog"
+		}
+		if noCollisions {
+			replay += " --no-collisions"
+		}
+		fmt.Printf("replay: %s --seed %d --trace\n", replay, failing[0])
 	}
 	if mutName != "" {
 		if violations == 0 {

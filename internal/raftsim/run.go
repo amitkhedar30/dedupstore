@@ -46,11 +46,18 @@ func Run(seed int64, cfg Config, opt Options) (res Result) {
 	if e.failure != nil {
 		return done()
 	}
-	e.finalProposal()
+	if e.cs != nil {
+		e.catFinal()
+	} else {
+		e.finalProposal()
+	}
 	if e.failure != nil {
 		return done()
 	}
 	e.checkFinal()
+	if e.failure == nil && e.cs != nil {
+		e.catCheck()
+	}
 	return done()
 }
 

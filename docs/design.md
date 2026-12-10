@@ -368,3 +368,15 @@ Environment: the Raft simulator with the shared driver, an asynchronous disk (a 
 5. **`no-finished-ids`** is caught within 3,000 seeds (55%): the weakest of the four, because it needs a repeated `PutPending` to commit after the snapshot was deleted.
 6. **The checker never gives up** (budget 1,000,000 steps per history) in 3,000 seeds (60%). If it does, I will lower the operation rate before raising the budget, and I will report how many seeds gave up.
 
+
+### Follow-up experiment: can the simulator catch a delayed duplicate on its own?
+
+First results (details in the Results section below): the four catalog bugs were all caught, earlier than predicted. `no-finished-ids` and `non-idempotent-put` were both caught at seed 1 on the same operation, and it was not a delayed duplicate. It was one of my own **collision puts** (a client putting an ID that another client had already published and deleted), which a correct machine refuses and these two bugs accept. That is a real detection of the bug class, but not the path the finished-ID mechanism was designed for, which is a delayed copy of the owner's own request landing after the snapshot was deleted.
+
+To test the designed path alone, the simulator gets a switch (`CatNoCollisions`, CLI `--no-collisions`) that stops clients from putting each other's IDs. Then the only way to bring back a deleted or published ID is a delayed or duplicated request of its owner.
+
+Predictions, written before running:
+
+6. **`no-finished-ids` without collisions is caught within 3,000 seeds** (70%). Rough estimate: about 0.2% of puts are followed by a copy delayed past the owner's put, promote and delete, so about 120 chances in 3,000 runs, and about a third of them must then be seen by a read.
+7. **`non-idempotent-put` without collisions is caught within 3,000 seeds** (85%). It does not need the delete, only a delayed copy landing after the promote.
+8. If either is **not** caught, the client network is too gentle to test the designed path, and the gap goes into the limits section instead of being tuned away.

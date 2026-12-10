@@ -18,6 +18,7 @@ package linz
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 )
 
@@ -110,32 +111,39 @@ func Check(m Model, ops []Op, budget int) Result {
 				minRet = o.Return
 			}
 		}
-		for i, o := range ops {
-			if lin.has(i) || o.Call >= minRet {
-				continue
-			}
-			steps++
-			if budget > 0 && steps > budget {
-				gaveUp = true
-				return false
-			}
-			next, ok := m.Step(state, o)
-			if !ok {
-				continue
-			}
-			lin.set(i)
-			path = append(path, o.ID)
-			rem := remaining
-			if !o.Optional {
-				rem--
-			}
-			if dfs(next, rem) {
-				return true
-			}
-			path = path[:len(path)-1]
-			lin.clear(i)
-			if gaveUp {
-				return false
+		// Required operations are tried before optional ones. An unknown write is
+		// placed only when no required operation fits, which keeps the search small
+		// on histories that are linearizable. The order changes how fast an answer
+		// is found, never which answer it is.
+		for pass := 0; pass < 2; pass++ {
+			wantOptional := pass == 1
+			for i, o := range ops {
+				if lin.has(i) || o.Call >= minRet || o.Optional != wantOptional {
+					continue
+				}
+				steps++
+				if budget > 0 && steps > budget {
+					gaveUp = true
+					return false
+				}
+				next, ok := m.Step(state, o)
+				if !ok {
+					continue
+				}
+				lin.set(i)
+				path = append(path, o.ID)
+				rem := remaining
+				if !o.Optional {
+					rem--
+				}
+				if dfs(next, rem) {
+					return true
+				}
+				path = path[:len(path)-1]
+				lin.clear(i)
+				if gaveUp {
+					return false
+				}
 			}
 		}
 		if !gaveUp {
@@ -151,9 +159,47 @@ func Check(m Model, ops []Op, budget int) Result {
 	if gaveUp {
 		res.Msg = fmt.Sprintf("gave up after %d steps", steps)
 	} else {
-		res.Msg = "no linearization exists; " + describePrefix(m, ops, best)
+		res.Msg = "no linearization exists; " + describePrefix(m, ops, best) + describeStuck(m, ops, best)
 	}
 	return res
+}
+
+// describeStuck names the first few required operations that the deepest
+// attempt left unplaced, earliest return first. The earliest is the one that no
+// order could fit.
+func describeStuck(m Model, ops []Op, prefix []int) string {
+	placed := map[int]bool{}
+	for _, id := range prefix {
+		placed[id] = true
+	}
+	var left []Op
+	for _, o := range ops {
+		if !o.Optional && !placed[o.ID] {
+			left = append(left, o)
+		}
+	}
+	sort.Slice(left, func(i, j int) bool { return left[i].Return < left[j].Return })
+	if len(left) == 0 {
+		return ""
+	}
+	if len(left) > 3 {
+		left = left[:3]
+	}
+	desc := func(o Op) string {
+		if m.Describe != nil {
+			return m.Describe(o)
+		}
+		return fmt.Sprintf("op%d(%v -> %v)", o.ID, o.In, o.Out)
+	}
+	var sb strings.Builder
+	sb.WriteString("; it then could not place, earliest return first: ")
+	for i, o := range left {
+		if i > 0 {
+			sb.WriteString(", ")
+		}
+		sb.WriteString(desc(o))
+	}
+	return sb.String()
 }
 
 func describePrefix(m Model, ops []Op, prefix []int) string {
