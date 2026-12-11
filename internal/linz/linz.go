@@ -17,6 +17,7 @@
 package linz
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"sort"
 	"strings"
@@ -77,6 +78,10 @@ func (b bitset) key() string {
 	return sb.String()
 }
 
+// maxMemo bounds the memory of the search: the memo holds 16 bytes of hash per
+// state, so this is a few hundred megabytes at most. Hitting it counts as giving up.
+const maxMemo = 6_000_000
+
 // Check searches for a linearization of ops. budget bounds the number of search
 // steps; 0 means no bound.
 func Check(m Model, ops []Op, budget int) Result {
@@ -88,7 +93,7 @@ func Check(m Model, ops []Op, budget int) Result {
 		}
 	}
 	lin := newBitset(n)
-	failed := map[string]struct{}{}
+	failed := map[[16]byte]struct{}{}
 	var path, best []int
 	steps := 0
 	gaveUp := false
@@ -101,7 +106,9 @@ func Check(m Model, ops []Op, budget int) Result {
 		if len(path) > len(best) {
 			best = append(best[:0], path...)
 		}
-		memo := lin.key() + "|" + m.Key(state)
+		sum := sha256.Sum256([]byte(lin.key() + "|" + m.Key(state)))
+		var memo [16]byte
+		copy(memo[:], sum[:16]) // 128 bits: a collision would be a one-in-10^20 event
 		if _, bad := failed[memo]; bad {
 			return false
 		}
@@ -147,6 +154,10 @@ func Check(m Model, ops []Op, budget int) Result {
 			}
 		}
 		if !gaveUp {
+			if len(failed) >= maxMemo {
+				gaveUp = true // out of memory budget: report it, never a wrong answer
+				return false
+			}
 			failed[memo] = struct{}{}
 		}
 		return false

@@ -33,7 +33,7 @@ const usage = `usage:
     Replicas and write quorum come from DEDUP_REPLICAS (default 3)
     and DEDUP_WRITE_QUORUM (default 2).
     deterministic simulation:
-    dedup simulate [--config default|chaos|stalls|tight] [--seeds N] [--start S]
+    dedup simulate [--config default|chaos|stalls|tight|meta|meta-chaos|meta-stalls|meta-outage] [--seeds N] [--start S]
                    [--mutant NAME] [--keep-going] [--seed S [--trace]]
 `
 
