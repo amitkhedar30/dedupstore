@@ -12,7 +12,7 @@ import (
 
 // runSimulate implements:
 //
-//	dedup simulate [--config default|chaos|stalls|tight] [--seeds N] [--start S]
+//	dedup simulate [--config default|chaos|stalls|tight|meta|meta-chaos|meta-stalls|meta-outage] [--seeds N] [--start S]
 //	               [--mutant NAME] [--keep-going] [--seed S [--trace]]
 func runSimulate(args []string) error {
 	seeds, start := 1000, int64(1)
@@ -83,14 +83,23 @@ func runSimulate(args []string) error {
 	}
 
 	var mut sim.Mutant
+	var metaMut sim.MetaMutant
 	if mutName != "" {
 		m, err := sim.ParseMutant(mutName)
-		if err != nil {
-			return err
-		}
-		mut = m
-		if !cfgSet {
-			cfgName = m.ConfigName() // a planted bug in the stall protection needs the stall configuration
+		if err == nil {
+			mut = m
+			if !cfgSet {
+				cfgName = m.ConfigName() // a planted bug in the stall protection needs the stall configuration
+			}
+		} else {
+			mm, merr := sim.ParseMetaMutant(mutName)
+			if merr != nil {
+				return fmt.Errorf("%v; or, for the metadata group: %v", err, merr)
+			}
+			metaMut = mm
+			if !cfgSet {
+				cfgName = mm.ConfigName()
+			}
 		}
 	}
 	cfg, err := sim.ConfigByName(cfgName)
@@ -98,6 +107,7 @@ func runSimulate(args []string) error {
 		return err
 	}
 	cfg.Mutant = mut
+	cfg.MetaMutant = metaMut
 
 	if hasSingle {
 		res := sim.Run(single, cfg, sim.Options{KeepTrace: trace})
@@ -162,7 +172,11 @@ func runSimulate(args []string) error {
 	if firstErr != nil {
 		fmt.Printf("first failure: %v\n", firstErr)
 		fmt.Printf("failing seeds: %v\n", firstSeeds)
-		fmt.Printf("replay: dedup simulate --config %s --seed %d --trace\n", cfgName, firstSeeds[0])
+		replay := fmt.Sprintf("dedup simulate --config %s", cfgName)
+		if mutName != "" {
+			replay += " --mutant " + mutName
+		}
+		fmt.Printf("replay: %s --seed %d --trace\n", replay, firstSeeds[0])
 	}
 
 	if mutName != "" {

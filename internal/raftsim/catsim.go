@@ -42,8 +42,17 @@ type catOp struct {
 	ret      int64
 	done     bool
 	gaveUp   bool
-	trusted  bool // the response came from the first application of this request
-	res      catalog.Result
+	trusted  bool   // the response came from the first application of this request
+	applied  uint64 // log index of the application that produced the response
+	ext      bool   // submitted from outside (external mode)
+
+	// External mode: what the group's own log says about this request, whatever
+	// the client saw. effected is set when the request's first application commits.
+	effected   bool
+	effectTick int64
+	firstRes   catalog.Result
+	follows    int // redirects an external client followed at once
+	res        catalog.Result
 }
 
 type catClient struct {
@@ -65,6 +74,7 @@ type catResp struct {
 	trusted  bool
 	redirect bool
 	lead     int
+	index    uint64 // log index of the application that produced the reply
 }
 
 type catSim struct {
@@ -80,6 +90,13 @@ type catSim struct {
 	pending map[int]map[uint64]catProp // per node: log index of a proposal it must answer
 	first   map[uint64]uint64          // request -> log index of its first application
 	stateAt map[uint64]string          // log index -> state key after applying it
+
+	// External mode (see external.go).
+	truth    *catalog.Machine // every committed command applied once, in log order
+	truthIdx uint64
+	viewAt   map[uint64][]catalog.Snapshot // ExpireAndRead applied at this index: the published snapshots it saw
+	extHint  int
+	byReq    map[uint64]*catOp // external requests by number
 }
 
 func newCatSim(e *Engine) *catSim {
@@ -90,6 +107,10 @@ func newCatSim(e *Engine) *catSim {
 		pending: map[int]map[uint64]catProp{},
 		first:   map[uint64]uint64{},
 		stateAt: map[uint64]string{},
+		truth:   catalog.New(e.cfg.Mutant.catalogFaults()),
+		viewAt:  map[uint64][]catalog.Snapshot{},
+		extHint: -1,
+		byReq:   map[uint64]*catOp{},
 	}
 	for i := 0; i < e.cfg.Nodes; i++ {
 		cs.pending[i] = map[uint64]catProp{}
@@ -292,6 +313,16 @@ func (e *Engine) catResponse(ev *event) {
 	if r.redirect {
 		if c != nil {
 			c.hint = r.lead
+		} else {
+			e.cs.extHint = r.lead
+			if op.ext && r.lead >= 0 && op.follows < 8 {
+				// An external client follows a leader hint at once instead of waiting for
+				// its retry timer, as a real client library does.
+				op.follows++
+				op.attempts++
+				op.lastSend = e.now
+				e.catNet(&event{kind: evReq, node: r.lead, op: op})
+			}
 		}
 		return
 	}
@@ -299,6 +330,7 @@ func (e *Engine) catResponse(ev *event) {
 	op.ret = e.cs.tick()
 	op.trusted = r.trusted
 	op.res = r.res
+	op.applied = r.index
 	if !r.trusted {
 		e.stats.CatRepeatReplies++
 	}
@@ -306,6 +338,8 @@ func (e *Engine) catResponse(ev *event) {
 	if c != nil {
 		c.hint = ev.node
 		e.catComplete(c, op)
+	} else {
+		e.cs.extHint = ev.node
 	}
 }
 
@@ -323,6 +357,14 @@ func (e *Engine) catApply(n *simNode, ent raft.Entry) {
 	}
 	res := n.cat.Apply(cmd)
 
+	if ent.Index > cs.truthIdx {
+		cs.truthIdx = ent.Index
+		cs.truth.Apply(cmd)
+		if cmd.Op == catalog.OpExpireAndRead {
+			cs.viewAt[ent.Index] = res.Published
+		}
+	}
+
 	key := n.cat.Key()
 	if prev, ok := cs.stateAt[ent.Index]; ok && prev != key {
 		e.fail("C1", "node %d reached a different catalog state than another node after applying index %d (%s)", n.id, ent.Index, cmd)
@@ -338,6 +380,12 @@ func (e *Engine) catApply(n *simNode, ent raft.Entry) {
 		first = at == ent.Index
 	}
 
+	if first {
+		if op := cs.byReq[cmd.Req]; op != nil {
+			op.effected, op.effectTick, op.firstRes = true, cs.tick(), res
+		}
+	}
+
 	p, ok := cs.pending[n.id][ent.Index]
 	if !ok {
 		return
@@ -346,7 +394,7 @@ func (e *Engine) catApply(n *simNode, ent raft.Entry) {
 	if p.term != ent.Term || p.data != string(ent.Data) {
 		return // the proposal at this index was overwritten by another leader's entry
 	}
-	e.catNet(&event{kind: evResp, node: n.id, op: p.op, resp: &catResp{res: res, trusted: first || cmd.Op.IsRead()}})
+	e.catNet(&event{kind: evResp, node: n.id, op: p.op, resp: &catResp{res: res, trusted: first || cmd.Op.IsRead(), index: ent.Index}})
 }
 
 // catFinal reads the whole catalog once more through the log after everything
@@ -418,6 +466,17 @@ func (e *Engine) catHistory() []linz.Op {
 			ops = append(ops, linz.Op{ID: int(o.id), Call: o.call, Return: o.ret, In: o.cmd, Out: o.res})
 		case o.cmd.Op.IsRead():
 			// no trusted answer, no effect
+		case o.ext:
+			// A request from outside whose client has no trustworthy answer. The log
+			// says whether it took effect, and what its first application returned
+			// and when. The request is checked as an operation that completed at that
+			// moment; one that never committed had no effect and is left out. This is
+			// weaker as evidence about the group than treating it as "unknown", and it
+			// cannot explain away an inconsistent read, which the free version can.
+			e.stats.CatUnknown++
+			if o.effected {
+				ops = append(ops, linz.Op{ID: int(o.id), Call: o.call, Return: o.effectTick, In: o.cmd, Out: o.firstRes})
+			}
 		default:
 			e.stats.CatUnknown++
 			ops = append(ops, linz.Op{ID: int(o.id), Call: o.call, Return: linz.Infinity, Optional: true, In: o.cmd})

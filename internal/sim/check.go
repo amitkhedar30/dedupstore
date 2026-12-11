@@ -98,6 +98,11 @@ func (w *World) restoreCompare(repo *backup.Repo, id string) restoreOutcome {
 // everything that should exist does, and nothing else does.
 func (w *World) finalChecks() error {
 	w.trace.Addf("final: converge")
+	if w.meta != nil {
+		if err := w.meta.settle(); err != nil {
+			return err
+		}
+	}
 
 	// S6: the repository and the model agree on which snapshots exist.
 	ids, err := w.repo.List()
@@ -108,14 +113,44 @@ func (w *World) finalChecks() error {
 	sort.Strings(want)
 	got := append([]string(nil), ids...)
 	sort.Strings(got)
+	if w.meta != nil {
+		// A delete with no answer may or may not have happened: accept either.
+		var kept []string
+		for _, id := range want {
+			if w.meta.deleteUnknown[id] {
+				continue
+			}
+			kept = append(kept, id)
+		}
+		want = kept
+		var present []string
+		for _, id := range got {
+			if w.meta.deleteUnknown[id] {
+				continue
+			}
+			present = append(present, id)
+		}
+		got = present
+	}
 	if strings.Join(got, ",") != strings.Join(want, ",") {
 		return w.violation("S6", "the repository lists snapshots %v but the model expects %v", got, want)
 	}
 
 	// S7: no backup is running any more, so none may have left a pending record.
+	// With a metadata group, a backup one of whose catalog calls got no answer may
+	// have left one; the final collection below must expire it.
 	pend, err := w.repo.PendingIDs()
 	if err != nil {
 		return w.violation("harness", "listing pending records: %v", err)
+	}
+	if w.meta != nil {
+		var bad []string
+		for _, id := range pend {
+			if rec := w.meta.recs[id]; rec == nil || !rec.uncertain {
+				bad = append(bad, id)
+			}
+		}
+		pend = bad
 	}
 	if len(pend) != 0 {
 		return w.violation("S7", "pending records %v were left behind although no backup is running", pend)
@@ -123,6 +158,10 @@ func (w *World) finalChecks() error {
 
 	// Let everything become old enough to collect, repair, and collect.
 	w.clock.Advance(3 * w.cfg.Grace)
+	if w.meta != nil {
+		w.clock.Advance(w.ttl) // and every pending record old enough to expire
+		w.meta.advance()
+	}
 	hs, err := w.repo.ChunkHashes()
 	if err != nil {
 		return w.violation("harness", "listing chunks: %s", w.errStr(err))
@@ -135,7 +174,14 @@ func (w *World) finalChecks() error {
 		if err := w.markReferenced(); err != nil {
 			return nil, err
 		}
-		out, expired, err := w.repo.LiveForGC(w.clock.Now(), w.ttl)
+		gcRepo := w.repo
+		if w.meta != nil {
+			gcRepo = w.finalRepo // through the group, like every other GC
+		}
+		out, expired, err := gcRepo.LiveForGC(w.clock.Now(), w.ttl)
+		if err != nil && w.meta != nil {
+			err = fmt.Errorf("L1: the metadata group did not answer after it was healed: %w", err)
+		}
 		w.stats.PendingExpired += expired
 		return out, err
 	}
@@ -193,5 +239,19 @@ func (w *World) finalChecks() error {
 		}
 	}
 	w.trace.Addf("final: %d snapshots restored, %d chunks healthy", len(ids), len(hs))
+
+	if w.meta != nil {
+		// The final collection expired every pending record, and the group's own
+		// end-of-run checks (R1 to R5, C1, and R4 for every call made) must pass.
+		if err := w.meta.settle(); err != nil {
+			return err
+		}
+		if left := w.meta.pendingLeft(); len(left) != 0 {
+			return w.violation("S7", "pending records %v survived the final collection", left)
+		}
+		if err := w.meta.finish(); err != nil {
+			return err
+		}
+	}
 	return nil
 }

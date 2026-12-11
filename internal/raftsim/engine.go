@@ -615,10 +615,18 @@ func (e *Engine) onElected(n *simNode) {
 	e.stats.Elections++
 	e.trace.add(true, "t=%d node %d is elected leader of term %d", e.now, n.id, t)
 
-	// R3: a new leader holds every entry that has already been committed.
+	// R3 (leader completeness): a leader of term t holds every entry that was
+	// committed in a term lower than t. Entries committed in a higher term are not
+	// its concern: a leader of term 25 can still be elected, on a delayed vote,
+	// after term 26 has a leader that has committed entries, and then rightly has
+	// something else at those indexes (seed 1379 of meta-chaos, 2b-3). The check
+	// used to cover every committed entry, which the Raft paper (section 5.4.3)
+	// does not promise.
 	idxs := make([]uint64, 0, len(e.committed))
-	for i := range e.committed {
-		idxs = append(idxs, i)
+	for i, k := range e.committed {
+		if k.term < t {
+			idxs = append(idxs, i)
+		}
 	}
 	sort.Slice(idxs, func(a, b int) bool { return idxs[a] < idxs[b] })
 	for _, i := range idxs {

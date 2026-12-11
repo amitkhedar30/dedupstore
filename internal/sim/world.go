@@ -16,6 +16,7 @@ import (
 
 	"github.com/amitkhedar30/dedupstore/internal/backup"
 	"github.com/amitkhedar30/dedupstore/internal/cluster"
+	"github.com/amitkhedar30/dedupstore/internal/raftsim"
 	"github.com/amitkhedar30/dedupstore/internal/store"
 )
 
@@ -52,6 +53,13 @@ type Config struct {
 	Stalls bool // processes are paused at the worst moments, with time passing
 
 	StallKind string // "", "backup" or "gc": limits Stalls to one kind
+
+	// Meta puts the snapshot metadata in a simulated Raft group instead of a
+	// directory: "" (a directory), "quiet" (the group never fails), "chaos"
+	// (crashes, partitions, loss, duplication, delay) or "outage" (the same, with a
+	// majority often missing).
+	Meta       string
+	MetaMutant MetaMutant
 
 	Mutant Mutant
 }
@@ -121,8 +129,24 @@ func ConfigByName(name string) (Config, error) {
 		return c, nil
 	case "tight":
 		return TightConfig(), nil
+	case "meta":
+		c := DefaultConfig()
+		c.Meta = "quiet"
+		return c, nil
+	case "meta-chaos":
+		c := ChaosConfig()
+		c.Meta = "chaos"
+		return c, nil
+	case "meta-stalls":
+		c := StallConfig()
+		c.Meta = "chaos"
+		return c, nil
+	case "meta-outage":
+		c := ChaosConfig()
+		c.Meta = "outage"
+		return c, nil
 	}
-	return Config{}, fmt.Errorf("unknown config %q (want default, chaos, stalls, stall-backup, stall-gc or tight)", name)
+	return Config{}, fmt.Errorf("unknown config %q (want default, chaos, stalls, stall-backup, stall-gc, tight, meta, meta-chaos, meta-stalls or meta-outage)", name)
 }
 
 // Options controls what a run records.
@@ -148,6 +172,17 @@ type Stats struct {
 	PendingExpired            int // pending records GC expired
 	ReadFaults                int // GC runs whose snapshot store was made unreadable
 	Scrubs                    int
+
+	// Meta mode.
+	BackupsUnknown   int // backups that reported "unknown"
+	BackupsAdopted   int // of those, how many turned out published (counted when it happened)
+	LingeringPending int // backups that left a pending record behind after a catalog call got no answer
+	DeletesUnknown   int // deletes with no answer
+	MetaNoAnswer     int // catalog calls that got no answer
+	MetaResends      int // catalog requests sent again
+	GCNoCatalog      int // GC runs that stopped because the catalog did not answer
+	ScrubsSkipped    int // scrubs that could not list the snapshots
+	Meta             raftsim.Stats
 
 	Faults      int // calls hit by a fault
 	Crashes     int
@@ -176,6 +211,15 @@ func (s *Stats) Add(o Stats) {
 	s.PendingExpired += o.PendingExpired
 	s.ReadFaults += o.ReadFaults
 	s.Scrubs += o.Scrubs
+	s.BackupsUnknown += o.BackupsUnknown
+	s.BackupsAdopted += o.BackupsAdopted
+	s.LingeringPending += o.LingeringPending
+	s.DeletesUnknown += o.DeletesUnknown
+	s.MetaNoAnswer += o.MetaNoAnswer
+	s.MetaResends += o.MetaResends
+	s.GCNoCatalog += o.GCNoCatalog
+	s.ScrubsSkipped += o.ScrubsSkipped
+	s.Meta.Add(o.Meta)
 	s.Faults += o.Faults
 	s.Crashes += o.Crashes
 	s.Wipes += o.Wipes
@@ -223,13 +267,15 @@ type World struct {
 	envRng   *rand.Rand
 	faultRng *rand.Rand
 
-	nodes    []*SimNode
-	nodeByID map[string]*SimNode
-	cl       *cluster.Cluster
-	repoDir  string
-	repo     *backup.Repo // the referee's handle, used by the invariant checks
-	pool     [][]byte
-	setupErr error
+	nodes     []*SimNode
+	nodeByID  map[string]*SimNode
+	cl        *cluster.Cluster
+	repoDir   string
+	repo      *backup.Repo // the referee's handle, used by the invariant checks
+	meta      *metaWorld   // nil unless the metadata lives in a Raft group
+	finalRepo *backup.Repo // meta mode: a handle that reaches the group through the network, for the final checks
+	pool      [][]byte
+	setupErr  error
 
 	// The model: what ought to be true.
 	published []string // snapshot IDs, in the order clients saw them published
@@ -330,7 +376,13 @@ func newWorld(seed int64, cfg Config, opt Options) (*World, error) {
 	w.cl = cl
 
 	w.pool = makePool(w.stream("pool"))
+	if cfg.Meta != "" {
+		w.meta = newMetaWorld(w, opt.KeepTrace)
+	}
 	w.repo = w.newRepo("ref")
+	if w.meta != nil {
+		w.finalRepo = w.newRepo("final")
+	}
 	if w.setupErr != nil {
 		err := w.setupErr
 		w.close()
@@ -347,12 +399,18 @@ func (w *World) newRepo(tag string) *backup.Repo {
 	if w.cfg.Mutant == MutNoPin {
 		cs = noPinStore{ChunkStore: w.cl}
 	}
-	r, err := backup.OpenRepoWithChunks(w.repoDir, cs)
-	if err != nil {
-		if w.setupErr == nil {
-			w.setupErr = err
+	var r *backup.Repo
+	if w.meta != nil {
+		r = w.meta.repoFor(cs, tag)
+	} else {
+		var err error
+		r, err = backup.OpenRepoWithChunks(w.repoDir, cs)
+		if err != nil {
+			if w.setupErr == nil {
+				w.setupErr = err
+			}
+			return nil
 		}
-		return nil
 	}
 	calls := 0
 	r.MaxDuration = w.cfg.MaxBackup
@@ -417,6 +475,10 @@ func (w *World) before(step int, a *Actor) {
 			w.resumeJump = 0
 		}
 	}
+	if w.meta != nil {
+		w.meta.advance()
+		w.meta.reconcile()
+	}
 	w.trace.Addf("step %d t=%dms %s: %s", step, w.clock.Now().Sub(w.t0).Milliseconds(), a.Name, a.pending)
 }
 
@@ -430,6 +492,9 @@ func (w *World) after(step int, a *Actor) error {
 // enterQuiet ends the chaos: every node is up and nothing else goes wrong.
 func (w *World) enterQuiet() {
 	w.quiet = true
+	if w.meta != nil {
+		w.meta.e.EnterQuiet()
+	}
 	for _, n := range w.nodes {
 		n.down = false
 	}
@@ -648,6 +713,11 @@ func Run(seed int64, cfg Config, opt Options) (res Result) {
 	res.Digest = w.trace.Digest()
 	res.Stats = w.stats
 	res.Trace = w.trace.Lines()
+	if w.meta != nil && opt.KeepTrace {
+		for _, l := range w.meta.e.TraceLines() {
+			res.Trace = append(res.Trace, "raft: "+l)
+		}
+	}
 	res.Err = err
 	return res
 }

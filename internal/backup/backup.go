@@ -9,7 +9,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/amitkhedar30/dedupstore/internal/chunker"
@@ -47,11 +46,15 @@ func (r *Repo) newSuffix() (string, error) {
 	return hex.EncodeToString(rnd[:]), nil
 }
 
-// Repo is a backup repository: a chunk store plus directories of snapshots
+// Repo is a backup repository: a chunk store plus a catalog of snapshots
 // (published) and pending records (written, not yet published).
 type Repo struct {
-	root       string // absolute path of the repository
-	chunks     store.ChunkStore
+	root   string // absolute path of the repository, or "" if the catalog is not a directory
+	chunks store.ChunkStore
+	cat    Catalog
+
+	// snapDir and pendingDir are set only when the catalog is a DirCatalog. They
+	// exist so that tests can plant files in it.
 	snapDir    string
 	pendingDir string
 
@@ -111,14 +114,23 @@ func OpenRepoWithChunks(dir string, cs store.ChunkStore) (*Repo, error) {
 	if err != nil {
 		return nil, err
 	}
-	snapDir := filepath.Join(root, "snapshots")
-	pendingDir := filepath.Join(root, "pending")
-	for _, d := range []string{snapDir, pendingDir} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
-			return nil, err
+	dc, err := OpenDirCatalog(root)
+	if err != nil {
+		return nil, err
+	}
+	r := &Repo{root: root, chunks: cs, cat: dc, snapDir: dc.snapDir, pendingDir: dc.pendingDir}
+	dc.afterPendingRead = func() {
+		if r.afterPendingRead != nil {
+			r.afterPendingRead()
 		}
 	}
-	return &Repo{root: root, chunks: cs, snapDir: snapDir, pendingDir: pendingDir}, nil
+	return r, nil
+}
+
+// OpenRepoWithCatalog opens a repository whose metadata lives in cat, for example
+// a replicated catalog, and whose chunks live in cs.
+func OpenRepoWithCatalog(cs store.ChunkStore, cat Catalog) *Repo {
+	return &Repo{chunks: cs, cat: cat}
 }
 
 // within reports whether child is parent itself or inside it.
@@ -155,7 +167,7 @@ func (r *Repo) Backup(srcDir string) (string, Stats, error) {
 	if !info.IsDir() {
 		return "", st, fmt.Errorf("backup: %s is not a directory", srcDir)
 	}
-	if within(absSrc, r.root) {
+	if r.root != "" && within(absSrc, r.root) {
 		return "", st, fmt.Errorf("backup: repository %s is inside the source directory", r.root)
 	}
 
@@ -215,12 +227,25 @@ func (r *Repo) Backup(srcDir string) (string, Stats, error) {
 
 	id, err := r.publish(snap)
 	if err != nil {
-		return "", st, err
+		// On ErrOutcomeUnknown the ID comes back with the error, so the caller can
+		// look for that snapshot in the list. For every other error it is empty.
+		return id, st, err
 	}
 	return id, st, nil
 }
 
 // publish runs steps 2 to 4 of the protocol described at Backup.
+//
+// If the catalog cannot say whether the promote happened (ErrOutcomeUnknown), the
+// pending record is left alone: removing it could not make the outcome any
+// clearer, and leaving it only means garbage collection expires it later, which
+// is always safe. The error wraps ErrOutcomeUnknown and comes back with the
+// snapshot ID, so the caller can tell the user which snapshot to look for.
+//
+// A backup therefore has three results: published (nil error), not published
+// (any other error), and unknown (ErrOutcomeUnknown). A snapshot that was
+// reported unknown and turns out to be published is complete and valid: the
+// chunks were pinned before the promote was sent.
 func (r *Repo) publish(snap *manifest.Snapshot) (string, error) {
 	if r.BeforePending != nil {
 		r.BeforePending()
@@ -229,14 +254,20 @@ func (r *Repo) publish(snap *manifest.Snapshot) (string, error) {
 	if err := r.assignID(snap); err != nil {
 		return "", err
 	}
-	path, err := r.writeRecord(r.pendingDir, snap)
-	promoted := false
+	finished := false // published, or the outcome is unknown: do not abort
 	defer func() {
-		if path != "" && !promoted {
-			_ = os.Remove(path) // an unpublished record must not linger
+		if !finished {
+			_ = r.cat.Abort(snap.ID) // an unpublished record must not linger
 		}
 	}()
-	if err != nil {
+	if err := r.cat.PutPending(snap); err != nil {
+		if errors.Is(err, ErrOutcomeUnknown) {
+			// The record may exist, but the promote was never sent, so it can only
+			// ever be expired, never published: report "not published".
+			finished = true
+			// Not %w: the caller must not read this as "unknown".
+			return "", fmt.Errorf("backup: the catalog did not confirm the pending record, so nothing was published: %v", err)
+		}
 		return "", err
 	}
 	if r.AfterPending != nil {
@@ -250,13 +281,16 @@ func (r *Repo) publish(snap *manifest.Snapshot) (string, error) {
 		r.BeforePublish()
 	}
 
-	renamed, err := r.promote(snap.ID)
-	if renamed {
-		promoted = true
+	published, err := r.cat.Promote(snap.ID)
+	if published || errors.Is(err, ErrOutcomeUnknown) {
+		finished = true
 	}
 	if err != nil {
-		if renamed {
+		if published {
 			return "", fmt.Errorf("backup: snapshot %s was published, but syncing the directories failed: %w", snap.ID, err)
+		}
+		if errors.Is(err, ErrOutcomeUnknown) {
+			return snap.ID, fmt.Errorf("backup: snapshot %s may or may not have been published: %w", snap.ID, err)
 		}
 		return "", err
 	}
@@ -309,42 +343,10 @@ func (r *Repo) saveSnapshot(s *manifest.Snapshot) (string, error) {
 }
 
 // LoadSnapshot reads and validates a snapshot by ID.
-func (r *Repo) LoadSnapshot(id string) (*manifest.Snapshot, error) {
-	if id == "" || id != filepath.Base(id) {
-		return nil, fmt.Errorf("backup: invalid snapshot id %q", id)
-	}
-	f, err := os.Open(filepath.Join(r.snapDir, id+".json"))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("backup: snapshot %q not found", id)
-	}
-	if err != nil {
-		return nil, err
-	}
-	defer f.Close()
-	s, err := manifest.Decode(f)
-	if err != nil {
-		return nil, err
-	}
-	if err := s.Validate(); err != nil {
-		return nil, err
-	}
-	return s, nil
-}
+func (r *Repo) LoadSnapshot(id string) (*manifest.Snapshot, error) { return r.cat.Get(id) }
 
 // List returns the IDs of all published snapshots, oldest first.
-func (r *Repo) List() ([]string, error) {
-	entries, err := os.ReadDir(r.snapDir)
-	if err != nil {
-		return nil, err
-	}
-	var ids []string
-	for _, e := range entries {
-		if name := e.Name(); strings.HasSuffix(name, ".json") {
-			ids = append(ids, strings.TrimSuffix(name, ".json"))
-		}
-	}
-	return ids, nil
-}
+func (r *Repo) List() ([]string, error) { return r.cat.List() }
 
 // Restore rebuilds snapshot id under dstDir. It never overwrites existing files.
 func (r *Repo) Restore(id, dstDir string) error {

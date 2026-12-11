@@ -71,10 +71,24 @@ func (w *World) backup(a *Actor, repo *backup.Repo, tag, src string, files tree,
 	faultsBefore := w.actorFaults[a.Name]
 	w.trace.Addf("%s: backup (%s) files=%d", a.Name, desc, len(files))
 
+	if w.meta != nil {
+		w.meta.begin(a.Name)
+	}
 	id, st, err := repo.Backup(src)
 	hit := w.actorFaults[a.Name] != faultsBefore
+	if w.meta != nil {
+		w.meta.end(a.Name, id, err, hit, want)
+	}
 
 	switch {
+	case errors.Is(err, backup.ErrOutcomeUnknown):
+		// The catalog did not say whether the promote happened. The snapshot may
+		// be published now or at any later time; reconcile adopts it then.
+		w.stats.BackupsUnknown++
+		w.trace.Addf("%s: backup %s has an unknown outcome: %s", a.Name, id, w.errStr(err))
+		w.meta.reconcile()
+		w.checkAftermath(tag, "", hit)
+		return
 	case err == nil:
 		w.published = append(w.published, id)
 		w.expected[id] = want
@@ -95,13 +109,19 @@ func (w *World) backup(a *Actor, repo *backup.Repo, tag, src string, files tree,
 	default:
 		w.failf("S3", "backup failed although none of its calls met a fault: %s", w.errStr(err))
 	}
-	w.checkAftermath(tag, id)
+	w.checkAftermath(tag, id, hit)
 }
 
 // checkAftermath is invariant S3: after any backup returns, it left no pending
 // record behind, a successful one is published, and a failed one published
 // nothing.
-func (w *World) checkAftermath(tag, id string) {
+//
+// With the metadata in a Raft group two of these are weaker. A backup one of
+// whose catalog calls got no answer (hit) may leave its pending record, which
+// garbage collection expires later. And a backup that reported "unknown" may
+// have published (id is empty then): it is adopted by the model as soon as the
+// catalog shows it, which may be later still.
+func (w *World) checkAftermath(tag, id string, hit bool) {
 	marker := "-" + tag + "-"
 	pend, err := w.repo.PendingIDs()
 	if err != nil {
@@ -109,6 +129,15 @@ func (w *World) checkAftermath(tag, id string) {
 	}
 	for _, p := range pend {
 		if strings.Contains(p, marker) {
+			if rec := w.recOf(p); rec != nil && rec.uncertain {
+				// Left by a backup (this one, or an earlier one of this actor) one of
+				// whose catalog calls got no answer; garbage collection expires it.
+				if !rec.counted {
+					rec.counted = true
+					w.stats.LingeringPending++
+				}
+				continue
+			}
 			w.failf("S3", "the backup by %s returned but left its pending record %s behind", tag, p)
 		}
 	}
@@ -122,12 +151,23 @@ func (w *World) checkAftermath(tag, id string) {
 			found = true
 		}
 		if _, known := w.expected[p]; !known && strings.Contains(p, marker) {
+			if w.meta != nil && w.meta.recs[p] != nil && w.meta.recs[p].verdict == bvInflight {
+				continue // a backup of this actor that is still running
+			}
 			w.failf("S3", "snapshot %s by %s is published although its backup reported failure", p, tag)
 		}
 	}
 	if id != "" && !found {
 		w.failf("S3", "backup by %s reported snapshot %s, but it is not published", tag, id)
 	}
+}
+
+// recOf returns what the referee knows about a snapshot ID in meta mode.
+func (w *World) recOf(id string) *backupRec {
+	if w.meta == nil {
+		return nil
+	}
+	return w.meta.recs[id]
 }
 
 func (w *World) restoreCheck(a *Actor, repo *backup.Repo, id string) {
@@ -159,7 +199,19 @@ func (w *World) restoreCheck(a *Actor, repo *backup.Repo, id string) {
 func (w *World) deleteSnapshot(a *Actor, repo *backup.Repo, id string) {
 	w.deleted[id] = true
 	if err := repo.DeleteSnapshot(id); err != nil {
-		w.failf("harness", "deleting snapshot %s: %s", id, w.errStr(err))
+		switch {
+		case w.meta != nil && errors.Is(err, backup.ErrOutcomeUnknown):
+			// The delete may or may not have happened; the final comparison accepts either.
+			w.meta.deleteUnknown[id] = true
+			w.stats.DeletesUnknown++
+			w.trace.Addf("%s: delete of %s has an unknown outcome", a.Name, id)
+			return
+		case w.meta != nil && !w.meta.truthHas(id):
+			// "Not found" from a retry whose first attempt removed it, or from a
+			// delete of the same snapshot by another actor: it is gone either way.
+		default:
+			w.failf("harness", "deleting snapshot %s: %s", id, w.errStr(err))
+		}
 	}
 	w.stats.Deleted++
 	w.trace.Addf("%s: deleted snapshot %s", a.Name, id)
@@ -186,14 +238,21 @@ func (w *World) gc(a *Actor, repo *backup.Repo, del bool) {
 			return nil, errReadFault
 		}
 		// The harness records what is referenced at the very moment GC reads it.
-		// No other actor can run in between, so this is exactly GC's live set.
-		if err := w.markReferenced(); err != nil {
-			w.failf("harness", "reading the snapshots at the start of GC: %s", w.errStr(err))
+		// With a directory no other actor can run in between, so this is exactly
+		// GC's live set. With a metadata group the read takes time, so the mark is
+		// taken from the group's own log, at the entry that answered GC.
+		if w.meta == nil {
+			if err := w.markReferenced(); err != nil {
+				w.failf("harness", "reading the snapshots at the start of GC: %s", w.errStr(err))
+			}
 		}
 		if w.cfg.Mutant == MutPendingIgnored {
 			return repo.ChunkHashes() // the planted bug: pending records do not count
 		}
 		hs, expired, err := repo.LiveForGC(w.gcNow(), ttl)
+		if w.meta != nil && err == nil {
+			w.meta.markFromExpire(a.Name)
+		}
 		w.stats.PendingExpired += expired
 		if expired > 0 {
 			w.trace.Addf("%s: gc expired %d pending records", a.Name, expired)
@@ -237,6 +296,13 @@ func (w *World) gc(a *Actor, repo *backup.Repo, del bool) {
 		}
 	case errors.Is(err, cluster.ErrGCTooSlow):
 		w.stats.GCTooSlow++
+	case w.meta != nil && errors.Is(err, backup.ErrNoAnswer):
+		// Without the catalog GC cannot know what is referenced, so it must stop
+		// before deleting anything (the same rule as I4).
+		if rep.Deleted != 0 {
+			w.failf("I4", "garbage collection deleted %d copies although the catalog did not answer", rep.Deleted)
+		}
+		w.stats.GCNoCatalog++
 	default:
 		w.failf("GC", "unexpected error: %s", w.errStr(err))
 	}
@@ -251,6 +317,13 @@ func (w *World) gc(a *Actor, repo *backup.Repo, del bool) {
 func (w *World) scrub(a *Actor, repo *backup.Repo, repair bool) {
 	hs, err := repo.ChunkHashes()
 	if err != nil {
+		if w.meta != nil {
+			// The listing is one call per snapshot, so a snapshot deleted in between,
+			// or a call with no answer, ends it. The scrub simply does not run.
+			w.stats.ScrubsSkipped++
+			w.trace.Addf("%s: scrub skipped, the snapshots could not be listed: %s", a.Name, w.errStr(err))
+			return
+		}
 		w.failf("harness", "listing chunks for scrub: %s", w.errStr(err))
 	}
 	rep := w.cl.Scrub(hs, cluster.ScrubOptions{Repair: repair})
