@@ -24,6 +24,12 @@ sleep 1
 
 step "backup 1, all metadata nodes up"
 "$BIN" cluster-backup "$REPO" "$SRC" "$NODES"
+# With the metadata group in use, <repo> holds no snapshot records. If it does, this
+# binary ignored DEDUP_META (an old build) and the rest of the demo would prove nothing.
+if [ -n "$(ls -A "$REPO")" ]; then
+  echo "FAIL: snapshot records were written under $REPO, so DEDUP_META was ignored. Run: make build" >&2
+  exit 1
+fi
 
 step "crash metadata node 0 (SIGKILL), backup 2"
 "$HERE/meta.sh" kill 0
@@ -37,7 +43,11 @@ sleep 1
 
 step "crash node 2 as well: no majority, the backup must say it does not know, not claim success"
 "$HERE/meta.sh" kill 2
-DEDUP_META_TIMEOUT=2s "$BIN" cluster-backup "$REPO" "$SRC" "$NODES" || echo "(exit $? as expected)"
+if DEDUP_META_TIMEOUT=2s "$BIN" cluster-backup "$REPO" "$SRC" "$NODES"; then
+  echo "FAIL: a backup was published with no metadata majority running" >&2
+  exit 1
+fi
+echo "(refused, as it should)"
 
 step "restart all three from their logs and list"
 "$HERE/meta.sh" start

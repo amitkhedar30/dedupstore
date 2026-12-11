@@ -37,6 +37,13 @@ start_node() {
   fi
   nohup "$BIN" meta "$i" "$BASE/meta$i" "$(addrs)" >"$RUN/meta$i.log" 2>&1 &
   echo $! >"$(pidfile "$i")"
+  sleep 0.5
+  if ! running "$i"; then
+    echo "meta$i exited right after starting; its log ($RUN/meta$i.log):" >&2
+    tail -5 "$RUN/meta$i.log" >&2
+    echo "(is $BIN built from this source? run: make build)" >&2
+    exit 1
+  fi
   echo "meta$i started (pid $!, port $((PORT0 + i)))"
 }
 
@@ -61,6 +68,7 @@ case "$cmd" in
     if [ -n "$idx" ]; then signal_node "$idx" TERM; else for ((i = 0; i < N; i++)); do signal_node "$i" TERM; done; fi ;;
   kill)
     [ -n "$idx" ] || { echo "usage: $0 kill <i>"; exit 2; }
+    running "$idx" || { echo "meta$idx is not running, so there is nothing to kill" >&2; exit 1; }
     signal_node "$idx" KILL ;;
   status)
     for ((i = 0; i < N; i++)); do
