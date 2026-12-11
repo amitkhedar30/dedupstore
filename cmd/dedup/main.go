@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -25,12 +26,22 @@ const usage = `usage:
   chunk node (run one per node):
     dedup node <id> <datadir> <host:port>
 
+  metadata group (replicated snapshot records; run one per node, 3 or more):
+    dedup meta <id> <datadir> <addr0,addr1,addr2>
+    With DEDUP_META=addr0,addr1,addr2 set, cluster-backup, cluster-restore,
+    cluster-scrub, gc, delete-snapshot and list keep their snapshot records in
+    that group instead of in <repo>. DEDUP_META_TIMEOUT (default 5s) is how long
+    one request waits for an answer.
+
   cluster (snapshots stored in <repo>, chunks stored on the nodes):
     dedup cluster-backup  <repo> <srcdir> <nodes>
     dedup cluster-restore <repo> <snapshot-id> <destdir> <nodes>
     <nodes> is id=host:port,id=host:port,...
     Replicas and write quorum come from DEDUP_REPLICAS (default 3)
     and DEDUP_WRITE_QUORUM (default 2).
+    deterministic simulation:
+    dedup simulate [--config default|chaos|stalls|tight|meta|meta-chaos|meta-stalls|meta-outage] [--seeds N] [--start S]
+                   [--mutant NAME] [--keep-going] [--seed S [--trace]]
 `
 
 func main() {
@@ -83,7 +94,13 @@ func run(args []string) error {
 		if len(args) != 2 {
 			return usageErr()
 		}
-		repo, err := backup.OpenRepo(args[1])
+		var repo *backup.Repo
+		var err error
+		if metaAddrs() != nil {
+			repo, err = openRepoWithChunks(args[1], nil)
+		} else {
+			repo, err = backup.OpenRepo(args[1])
+		}
 		if err != nil {
 			return err
 		}
@@ -95,6 +112,8 @@ func run(args []string) error {
 			fmt.Println(id)
 		}
 		return nil
+	case "meta":
+		return runMeta(args[1:])
 	case "node":
 		if len(args) != 4 {
 			return usageErr()
@@ -126,6 +145,10 @@ func run(args []string) error {
 		return runGC(args[1:])
 	case "delete-snapshot":
 		return runDeleteSnapshot(args[1:])
+	case "simulate":
+		return runSimulate(args[1:])
+	case "simulate-raft":
+		return runSimulateRaft(args[1:])
 	default:
 		return usageErr()
 	}
@@ -141,7 +164,7 @@ func openClusterRepo(repoDir, nodeSpec string) (*backup.Repo, func(), error) {
 		closeNodes()
 		return nil, nil, err
 	}
-	repo, err := backup.OpenRepoWithChunks(repoDir, cl)
+	repo, err := openRepoWithChunks(repoDir, cl)
 	if err != nil {
 		closeNodes()
 		return nil, nil, err
@@ -166,6 +189,11 @@ func runBackup(repo *backup.Repo, src string) error {
 	id, st, err := repo.Backup(src)
 	if showProgress {
 		fmt.Fprint(os.Stderr, "\r\033[K") // clear the progress line
+	}
+	if errors.Is(err, backup.ErrOutcomeUnknown) {
+		// Neither "published" nor "not published": the metadata service did not
+		// answer in time. Say so, and say how to find out.
+		return fmt.Errorf("%w\nThe backup may or may not have been published. Run `dedup list` to see whether snapshot %s is there; if it is not, run the backup again (stored data is not rewritten)", err, id)
 	}
 	if err != nil {
 		return err

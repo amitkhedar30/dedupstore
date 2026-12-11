@@ -541,8 +541,8 @@ func (x *VerifyResponse) GetStatuses() []ChunkStatus {
 
 type ListRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
-	After         []byte                 `protobuf:"bytes,1,opt,name=after,proto3" json:"after,omitempty"`  // empty: start from the beginning
-	Limit         uint32                 `protobuf:"varint,2,opt,name=limit,proto3" json:"limit,omitempty"` // 0: server default
+	After         []byte                 `protobuf:"bytes,1,opt,name=after,proto3" json:"after,omitempty"`
+	Limit         uint32                 `protobuf:"varint,2,opt,name=limit,proto3" json:"limit,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -643,17 +643,106 @@ func (x *ListResponse) GetMore() bool {
 	return false
 }
 
+type BeginGCRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	LeaseMs       int64                  `protobuf:"varint,1,opt,name=lease_ms,json=leaseMs,proto3" json:"lease_ms,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *BeginGCRequest) Reset() {
+	*x = BeginGCRequest{}
+	mi := &file_internal_nodeproto_chunknode_proto_msgTypes[11]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *BeginGCRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*BeginGCRequest) ProtoMessage() {}
+
+func (x *BeginGCRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_nodeproto_chunknode_proto_msgTypes[11]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use BeginGCRequest.ProtoReflect.Descriptor instead.
+func (*BeginGCRequest) Descriptor() ([]byte, []int) {
+	return file_internal_nodeproto_chunknode_proto_rawDescGZIP(), []int{11}
+}
+
+func (x *BeginGCRequest) GetLeaseMs() int64 {
+	if x != nil {
+		return x.LeaseMs
+	}
+	return 0
+}
+
+type BeginGCResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Token         uint64                 `protobuf:"varint,1,opt,name=token,proto3" json:"token,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *BeginGCResponse) Reset() {
+	*x = BeginGCResponse{}
+	mi := &file_internal_nodeproto_chunknode_proto_msgTypes[12]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *BeginGCResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*BeginGCResponse) ProtoMessage() {}
+
+func (x *BeginGCResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_internal_nodeproto_chunknode_proto_msgTypes[12]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use BeginGCResponse.ProtoReflect.Descriptor instead.
+func (*BeginGCResponse) Descriptor() ([]byte, []int) {
+	return file_internal_nodeproto_chunknode_proto_rawDescGZIP(), []int{12}
+}
+
+func (x *BeginGCResponse) GetToken() uint64 {
+	if x != nil {
+		return x.Token
+	}
+	return 0
+}
+
 type DeleteOldRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Hashes        [][]byte               `protobuf:"bytes,1,rep,name=hashes,proto3" json:"hashes,omitempty"`
 	MinAgeMs      int64                  `protobuf:"varint,2,opt,name=min_age_ms,json=minAgeMs,proto3" json:"min_age_ms,omitempty"`
+	Token         uint64                 `protobuf:"varint,3,opt,name=token,proto3" json:"token,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *DeleteOldRequest) Reset() {
 	*x = DeleteOldRequest{}
-	mi := &file_internal_nodeproto_chunknode_proto_msgTypes[11]
+	mi := &file_internal_nodeproto_chunknode_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -665,7 +754,7 @@ func (x *DeleteOldRequest) String() string {
 func (*DeleteOldRequest) ProtoMessage() {}
 
 func (x *DeleteOldRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_nodeproto_chunknode_proto_msgTypes[11]
+	mi := &file_internal_nodeproto_chunknode_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -678,7 +767,7 @@ func (x *DeleteOldRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteOldRequest.ProtoReflect.Descriptor instead.
 func (*DeleteOldRequest) Descriptor() ([]byte, []int) {
-	return file_internal_nodeproto_chunknode_proto_rawDescGZIP(), []int{11}
+	return file_internal_nodeproto_chunknode_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *DeleteOldRequest) GetHashes() [][]byte {
@@ -695,6 +784,13 @@ func (x *DeleteOldRequest) GetMinAgeMs() int64 {
 	return 0
 }
 
+func (x *DeleteOldRequest) GetToken() uint64 {
+	if x != nil {
+		return x.Token
+	}
+	return 0
+}
+
 type DeleteOldResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Statuses      []DeleteStatus         `protobuf:"varint,1,rep,packed,name=statuses,proto3,enum=chunknode.DeleteStatus" json:"statuses,omitempty"`
@@ -705,7 +801,7 @@ type DeleteOldResponse struct {
 
 func (x *DeleteOldResponse) Reset() {
 	*x = DeleteOldResponse{}
-	mi := &file_internal_nodeproto_chunknode_proto_msgTypes[12]
+	mi := &file_internal_nodeproto_chunknode_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -717,7 +813,7 @@ func (x *DeleteOldResponse) String() string {
 func (*DeleteOldResponse) ProtoMessage() {}
 
 func (x *DeleteOldResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_internal_nodeproto_chunknode_proto_msgTypes[12]
+	mi := &file_internal_nodeproto_chunknode_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -730,7 +826,7 @@ func (x *DeleteOldResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteOldResponse.ProtoReflect.Descriptor instead.
 func (*DeleteOldResponse) Descriptor() ([]byte, []int) {
-	return file_internal_nodeproto_chunknode_proto_rawDescGZIP(), []int{12}
+	return file_internal_nodeproto_chunknode_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *DeleteOldResponse) GetStatuses() []DeleteStatus {
@@ -782,11 +878,16 @@ const file_internal_nodeproto_chunknode_proto_rawDesc = "" +
 	"\x05limit\x18\x02 \x01(\rR\x05limit\":\n" +
 	"\fListResponse\x12\x16\n" +
 	"\x06hashes\x18\x01 \x03(\fR\x06hashes\x12\x12\n" +
-	"\x04more\x18\x02 \x01(\bR\x04more\"H\n" +
+	"\x04more\x18\x02 \x01(\bR\x04more\"+\n" +
+	"\x0eBeginGCRequest\x12\x19\n" +
+	"\blease_ms\x18\x01 \x01(\x03R\aleaseMs\"'\n" +
+	"\x0fBeginGCResponse\x12\x14\n" +
+	"\x05token\x18\x01 \x01(\x04R\x05token\"^\n" +
 	"\x10DeleteOldRequest\x12\x16\n" +
 	"\x06hashes\x18\x01 \x03(\fR\x06hashes\x12\x1c\n" +
 	"\n" +
-	"min_age_ms\x18\x02 \x01(\x03R\bminAgeMs\"i\n" +
+	"min_age_ms\x18\x02 \x01(\x03R\bminAgeMs\x12\x14\n" +
+	"\x05token\x18\x03 \x01(\x04R\x05token\"i\n" +
 	"\x11DeleteOldResponse\x123\n" +
 	"\bstatuses\x18\x01 \x03(\x0e2\x17.chunknode.DeleteStatusR\bstatuses\x12\x1f\n" +
 	"\vfreed_bytes\x18\x02 \x01(\x04R\n" +
@@ -798,13 +899,14 @@ const file_internal_nodeproto_chunknode_proto_rawDesc = "" +
 	"\fDeleteStatus\x12\x19\n" +
 	"\x15DELETE_STATUS_DELETED\x10\x00\x12\x1b\n" +
 	"\x17DELETE_STATUS_TOO_YOUNG\x10\x01\x12\x19\n" +
-	"\x15DELETE_STATUS_MISSING\x10\x022\xfc\x02\n" +
+	"\x15DELETE_STATUS_MISSING\x10\x022\xbe\x03\n" +
 	"\tChunkNode\x124\n" +
 	"\x03Has\x12\x15.chunknode.HasRequest\x1a\x16.chunknode.HasResponse\x12C\n" +
 	"\bPutBatch\x12\x1a.chunknode.PutBatchRequest\x1a\x1b.chunknode.PutBatchResponse\x124\n" +
 	"\x03Get\x12\x15.chunknode.GetRequest\x1a\x16.chunknode.GetResponse\x12=\n" +
 	"\x06Verify\x12\x18.chunknode.VerifyRequest\x1a\x19.chunknode.VerifyResponse\x127\n" +
-	"\x04List\x12\x16.chunknode.ListRequest\x1a\x17.chunknode.ListResponse\x12F\n" +
+	"\x04List\x12\x16.chunknode.ListRequest\x1a\x17.chunknode.ListResponse\x12@\n" +
+	"\aBeginGC\x12\x19.chunknode.BeginGCRequest\x1a\x1a.chunknode.BeginGCResponse\x12F\n" +
 	"\tDeleteOld\x12\x1b.chunknode.DeleteOldRequest\x1a\x1c.chunknode.DeleteOldResponseB7Z5github.com/amitkhedar30/dedupstore/internal/nodeprotob\x06proto3"
 
 var (
@@ -820,7 +922,7 @@ func file_internal_nodeproto_chunknode_proto_rawDescGZIP() []byte {
 }
 
 var file_internal_nodeproto_chunknode_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_internal_nodeproto_chunknode_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
+var file_internal_nodeproto_chunknode_proto_msgTypes = make([]protoimpl.MessageInfo, 15)
 var file_internal_nodeproto_chunknode_proto_goTypes = []any{
 	(ChunkStatus)(0),          // 0: chunknode.ChunkStatus
 	(DeleteStatus)(0),         // 1: chunknode.DeleteStatus
@@ -835,8 +937,10 @@ var file_internal_nodeproto_chunknode_proto_goTypes = []any{
 	(*VerifyResponse)(nil),    // 10: chunknode.VerifyResponse
 	(*ListRequest)(nil),       // 11: chunknode.ListRequest
 	(*ListResponse)(nil),      // 12: chunknode.ListResponse
-	(*DeleteOldRequest)(nil),  // 13: chunknode.DeleteOldRequest
-	(*DeleteOldResponse)(nil), // 14: chunknode.DeleteOldResponse
+	(*BeginGCRequest)(nil),    // 13: chunknode.BeginGCRequest
+	(*BeginGCResponse)(nil),   // 14: chunknode.BeginGCResponse
+	(*DeleteOldRequest)(nil),  // 15: chunknode.DeleteOldRequest
+	(*DeleteOldResponse)(nil), // 16: chunknode.DeleteOldResponse
 }
 var file_internal_nodeproto_chunknode_proto_depIdxs = []int32{
 	4,  // 0: chunknode.PutBatchRequest.chunks:type_name -> chunknode.Chunk
@@ -847,15 +951,17 @@ var file_internal_nodeproto_chunknode_proto_depIdxs = []int32{
 	7,  // 5: chunknode.ChunkNode.Get:input_type -> chunknode.GetRequest
 	9,  // 6: chunknode.ChunkNode.Verify:input_type -> chunknode.VerifyRequest
 	11, // 7: chunknode.ChunkNode.List:input_type -> chunknode.ListRequest
-	13, // 8: chunknode.ChunkNode.DeleteOld:input_type -> chunknode.DeleteOldRequest
-	3,  // 9: chunknode.ChunkNode.Has:output_type -> chunknode.HasResponse
-	6,  // 10: chunknode.ChunkNode.PutBatch:output_type -> chunknode.PutBatchResponse
-	8,  // 11: chunknode.ChunkNode.Get:output_type -> chunknode.GetResponse
-	10, // 12: chunknode.ChunkNode.Verify:output_type -> chunknode.VerifyResponse
-	12, // 13: chunknode.ChunkNode.List:output_type -> chunknode.ListResponse
-	14, // 14: chunknode.ChunkNode.DeleteOld:output_type -> chunknode.DeleteOldResponse
-	9,  // [9:15] is the sub-list for method output_type
-	3,  // [3:9] is the sub-list for method input_type
+	13, // 8: chunknode.ChunkNode.BeginGC:input_type -> chunknode.BeginGCRequest
+	15, // 9: chunknode.ChunkNode.DeleteOld:input_type -> chunknode.DeleteOldRequest
+	3,  // 10: chunknode.ChunkNode.Has:output_type -> chunknode.HasResponse
+	6,  // 11: chunknode.ChunkNode.PutBatch:output_type -> chunknode.PutBatchResponse
+	8,  // 12: chunknode.ChunkNode.Get:output_type -> chunknode.GetResponse
+	10, // 13: chunknode.ChunkNode.Verify:output_type -> chunknode.VerifyResponse
+	12, // 14: chunknode.ChunkNode.List:output_type -> chunknode.ListResponse
+	14, // 15: chunknode.ChunkNode.BeginGC:output_type -> chunknode.BeginGCResponse
+	16, // 16: chunknode.ChunkNode.DeleteOld:output_type -> chunknode.DeleteOldResponse
+	10, // [10:17] is the sub-list for method output_type
+	3,  // [3:10] is the sub-list for method input_type
 	3,  // [3:3] is the sub-list for extension type_name
 	3,  // [3:3] is the sub-list for extension extendee
 	0,  // [0:3] is the sub-list for field type_name
@@ -872,7 +978,7 @@ func file_internal_nodeproto_chunknode_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_internal_nodeproto_chunknode_proto_rawDesc), len(file_internal_nodeproto_chunknode_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   13,
+			NumMessages:   15,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

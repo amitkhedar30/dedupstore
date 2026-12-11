@@ -24,6 +24,7 @@ const (
 	ChunkNode_Get_FullMethodName       = "/chunknode.ChunkNode/Get"
 	ChunkNode_Verify_FullMethodName    = "/chunknode.ChunkNode/Verify"
 	ChunkNode_List_FullMethodName      = "/chunknode.ChunkNode/List"
+	ChunkNode_BeginGC_FullMethodName   = "/chunknode.ChunkNode/BeginGC"
 	ChunkNode_DeleteOld_FullMethodName = "/chunknode.ChunkNode/DeleteOld"
 )
 
@@ -32,22 +33,23 @@ const (
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 type ChunkNodeClient interface {
 	// Has reports, for each hash, whether this node stores that chunk.
-	// With touch set, every chunk found is also marked as just used
-	// (its modification time is refreshed), which keeps garbage collection
-	// away from it for the grace period.
+	// With touch set, every chunk found is also marked as just used.
 	Has(ctx context.Context, in *HasRequest, opts ...grpc.CallOption) (*HasResponse, error)
 	// PutBatch stores chunks durably: on success every chunk is on disk.
 	PutBatch(ctx context.Context, in *PutBatchRequest, opts ...grpc.CallOption) (*PutBatchResponse, error)
 	// Get returns a chunk after verifying its hash.
 	Get(ctx context.Context, in *GetRequest, opts ...grpc.CallOption) (*GetResponse, error)
-	// Verify re-reads and re-hashes stored chunks on the node. With
-	// quarantine set, corrupt chunk files are moved aside.
+	// Verify re-reads and re-hashes stored chunks on the node.
 	Verify(ctx context.Context, in *VerifyRequest, opts ...grpc.CallOption) (*VerifyResponse, error)
 	// List returns chunk hashes in hash order, strictly after `after`.
 	List(ctx context.Context, in *ListRequest, opts ...grpc.CallOption) (*ListResponse, error)
-	// DeleteOld deletes each chunk only if it is at least min_age_ms old by
-	// this node's own clock. The age check and the delete are atomic with
-	// respect to Has(touch).
+	// BeginGC starts a garbage collection session on this node. The node accepts
+	// DeleteOld only with the newest token, and only for lease_ms after this
+	// call, measured by its own clock.
+	BeginGC(ctx context.Context, in *BeginGCRequest, opts ...grpc.CallOption) (*BeginGCResponse, error)
+	// DeleteOld deletes each chunk only if it is at least min_age_ms old by this
+	// node's own clock, atomically with respect to Has(touch), and only under a
+	// valid lease (FAILED_PRECONDITION otherwise).
 	DeleteOld(ctx context.Context, in *DeleteOldRequest, opts ...grpc.CallOption) (*DeleteOldResponse, error)
 }
 
@@ -109,6 +111,16 @@ func (c *chunkNodeClient) List(ctx context.Context, in *ListRequest, opts ...grp
 	return out, nil
 }
 
+func (c *chunkNodeClient) BeginGC(ctx context.Context, in *BeginGCRequest, opts ...grpc.CallOption) (*BeginGCResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(BeginGCResponse)
+	err := c.cc.Invoke(ctx, ChunkNode_BeginGC_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *chunkNodeClient) DeleteOld(ctx context.Context, in *DeleteOldRequest, opts ...grpc.CallOption) (*DeleteOldResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(DeleteOldResponse)
@@ -124,22 +136,23 @@ func (c *chunkNodeClient) DeleteOld(ctx context.Context, in *DeleteOldRequest, o
 // for forward compatibility.
 type ChunkNodeServer interface {
 	// Has reports, for each hash, whether this node stores that chunk.
-	// With touch set, every chunk found is also marked as just used
-	// (its modification time is refreshed), which keeps garbage collection
-	// away from it for the grace period.
+	// With touch set, every chunk found is also marked as just used.
 	Has(context.Context, *HasRequest) (*HasResponse, error)
 	// PutBatch stores chunks durably: on success every chunk is on disk.
 	PutBatch(context.Context, *PutBatchRequest) (*PutBatchResponse, error)
 	// Get returns a chunk after verifying its hash.
 	Get(context.Context, *GetRequest) (*GetResponse, error)
-	// Verify re-reads and re-hashes stored chunks on the node. With
-	// quarantine set, corrupt chunk files are moved aside.
+	// Verify re-reads and re-hashes stored chunks on the node.
 	Verify(context.Context, *VerifyRequest) (*VerifyResponse, error)
 	// List returns chunk hashes in hash order, strictly after `after`.
 	List(context.Context, *ListRequest) (*ListResponse, error)
-	// DeleteOld deletes each chunk only if it is at least min_age_ms old by
-	// this node's own clock. The age check and the delete are atomic with
-	// respect to Has(touch).
+	// BeginGC starts a garbage collection session on this node. The node accepts
+	// DeleteOld only with the newest token, and only for lease_ms after this
+	// call, measured by its own clock.
+	BeginGC(context.Context, *BeginGCRequest) (*BeginGCResponse, error)
+	// DeleteOld deletes each chunk only if it is at least min_age_ms old by this
+	// node's own clock, atomically with respect to Has(touch), and only under a
+	// valid lease (FAILED_PRECONDITION otherwise).
 	DeleteOld(context.Context, *DeleteOldRequest) (*DeleteOldResponse, error)
 	mustEmbedUnimplementedChunkNodeServer()
 }
@@ -165,6 +178,9 @@ func (UnimplementedChunkNodeServer) Verify(context.Context, *VerifyRequest) (*Ve
 }
 func (UnimplementedChunkNodeServer) List(context.Context, *ListRequest) (*ListResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method List not implemented")
+}
+func (UnimplementedChunkNodeServer) BeginGC(context.Context, *BeginGCRequest) (*BeginGCResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method BeginGC not implemented")
 }
 func (UnimplementedChunkNodeServer) DeleteOld(context.Context, *DeleteOldRequest) (*DeleteOldResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method DeleteOld not implemented")
@@ -280,6 +296,24 @@ func _ChunkNode_List_Handler(srv interface{}, ctx context.Context, dec func(inte
 	return interceptor(ctx, in, info, handler)
 }
 
+func _ChunkNode_BeginGC_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(BeginGCRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ChunkNodeServer).BeginGC(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ChunkNode_BeginGC_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ChunkNodeServer).BeginGC(ctx, req.(*BeginGCRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _ChunkNode_DeleteOld_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(DeleteOldRequest)
 	if err := dec(in); err != nil {
@@ -324,6 +358,10 @@ var ChunkNode_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "List",
 			Handler:    _ChunkNode_List_Handler,
+		},
+		{
+			MethodName: "BeginGC",
+			Handler:    _ChunkNode_BeginGC_Handler,
 		},
 		{
 			MethodName: "DeleteOld",

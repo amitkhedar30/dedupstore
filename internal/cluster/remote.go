@@ -64,6 +64,8 @@ func (n *RemoteNode) mapErr(err error) error {
 		return fmt.Errorf("node %s: %w", n.id, store.ErrNotFound)
 	case codes.DataLoss:
 		return fmt.Errorf("node %s: %w", n.id, store.ErrCorrupt)
+	case codes.FailedPrecondition:
+		return fmt.Errorf("node %s: %w", n.id, store.ErrLeaseExpired)
 	default:
 		return fmt.Errorf("node %s: %w", n.id, err)
 	}
@@ -217,12 +219,36 @@ func (n *RemoteNode) List(after *store.Hash, limit int) ([]store.Hash, bool, err
 
 // DeleteOld asks the node to delete each chunk only if it is old enough by the
 // node's own clock.
-func (n *RemoteNode) DeleteOld(hashes []store.Hash, minAge time.Duration) ([]store.DeleteStatus, int64, error) {
+// BeginGC starts a garbage collection session on the node.
+func (n *RemoteNode) BeginGC(lease time.Duration) (uint64, error) {
+	ms := lease.Milliseconds()
+	if ms <= 0 {
+		return 0, fmt.Errorf("node %s: the lease must be at least 1ms", n.id)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), hasTimeout)
+	defer cancel()
+	resp, err := n.cl.BeginGC(ctx, &pb.BeginGCRequest{LeaseMs: ms})
+	if err != nil {
+		return 0, n.mapErr(err)
+	}
+	if resp.Token == 0 {
+		return 0, fmt.Errorf("node %s: BeginGC returned no token", n.id)
+	}
+	return resp.Token, nil
+}
+
+// DeleteOld asks the node to delete each chunk only if it is old enough by the
+// node's own clock, and only under the lease identified by token.
+func (n *RemoteNode) DeleteOld(hashes []store.Hash, minAge time.Duration, token uint64) ([]store.DeleteStatus, int64, error) {
 	out := make([]store.DeleteStatus, 0, len(hashes))
 	var freed int64
 	for start := 0; start < len(hashes); start += maxDeletePerRPC {
 		end := min(start+maxDeletePerRPC, len(hashes))
-		req := &pb.DeleteOldRequest{MinAgeMs: minAge.Milliseconds(), Hashes: make([][]byte, 0, end-start)}
+		req := &pb.DeleteOldRequest{
+			MinAgeMs: minAge.Milliseconds(),
+			Token:    token,
+			Hashes:   make([][]byte, 0, end-start),
+		}
 		for i := start; i < end; i++ {
 			h := hashes[i]
 			req.Hashes = append(req.Hashes, h[:])

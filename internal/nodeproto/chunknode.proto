@@ -6,22 +6,23 @@ option go_package = "github.com/amitkhedar30/dedupstore/internal/nodeproto";
 
 service ChunkNode {
   // Has reports, for each hash, whether this node stores that chunk.
-  // With touch set, every chunk found is also marked as just used
-  // (its modification time is refreshed), which keeps garbage collection
-  // away from it for the grace period.
+  // With touch set, every chunk found is also marked as just used.
   rpc Has(HasRequest) returns (HasResponse);
   // PutBatch stores chunks durably: on success every chunk is on disk.
   rpc PutBatch(PutBatchRequest) returns (PutBatchResponse);
   // Get returns a chunk after verifying its hash.
   rpc Get(GetRequest) returns (GetResponse);
-  // Verify re-reads and re-hashes stored chunks on the node. With
-  // quarantine set, corrupt chunk files are moved aside.
+  // Verify re-reads and re-hashes stored chunks on the node.
   rpc Verify(VerifyRequest) returns (VerifyResponse);
   // List returns chunk hashes in hash order, strictly after `after`.
   rpc List(ListRequest) returns (ListResponse);
-  // DeleteOld deletes each chunk only if it is at least min_age_ms old by
-  // this node's own clock. The age check and the delete are atomic with
-  // respect to Has(touch).
+  // BeginGC starts a garbage collection session on this node. The node accepts
+  // DeleteOld only with the newest token, and only for lease_ms after this
+  // call, measured by its own clock.
+  rpc BeginGC(BeginGCRequest) returns (BeginGCResponse);
+  // DeleteOld deletes each chunk only if it is at least min_age_ms old by this
+  // node's own clock, atomically with respect to Has(touch), and only under a
+  // valid lease (FAILED_PRECONDITION otherwise).
   rpc DeleteOld(DeleteOldRequest) returns (DeleteOldResponse);
 }
 
@@ -54,13 +55,16 @@ message VerifyRequest {
 message VerifyResponse { repeated ChunkStatus statuses = 1; }
 
 message ListRequest {
-  bytes after = 1;   // empty: start from the beginning
-  uint32 limit = 2;  // 0: server default
+  bytes after = 1;
+  uint32 limit = 2;
 }
 message ListResponse {
   repeated bytes hashes = 1;
   bool more = 2;
 }
+
+message BeginGCRequest { int64 lease_ms = 1; }
+message BeginGCResponse { uint64 token = 1; }
 
 enum DeleteStatus {
   DELETE_STATUS_DELETED = 0;
@@ -71,6 +75,7 @@ enum DeleteStatus {
 message DeleteOldRequest {
   repeated bytes hashes = 1;
   int64 min_age_ms = 2;
+  uint64 token = 3;
 }
 message DeleteOldResponse {
   repeated DeleteStatus statuses = 1;

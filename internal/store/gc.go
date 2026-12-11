@@ -1,6 +1,8 @@
 package store
 
 import (
+	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"os"
@@ -28,6 +30,16 @@ func (s DeleteStatus) String() string {
 	}
 }
 
+// ErrLeaseExpired means a garbage collection session may no longer delete: its
+// lease ran out, or a newer session replaced it.
+var ErrLeaseExpired = errors.New("store: the garbage collection lease has expired or was replaced by a newer one")
+
+// leaseState is the node-side limit on garbage collection.
+type leaseState struct {
+	token   uint64
+	expires time.Time
+}
+
 // Touch marks chunk h as just used by refreshing its modification time, and
 // reports whether the chunk exists. A single Chtimes call both checks and
 // refreshes, so a chunk is never reported present without having been refreshed.
@@ -36,9 +48,6 @@ func (s DeleteStatus) String() string {
 // then sees a fresh chunk and keeps it) or DeleteOld runs first (Touch then
 // reports the chunk missing and the caller writes it again). There is no third
 // outcome in which a chunk is reported present and then deleted.
-//
-// The refreshed time is not fsynced: after a power loss it may revert to the
-// older value.
 func (s *Store) Touch(h Hash) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -54,12 +63,42 @@ func (s *Store) Touch(h Hash) (bool, error) {
 	}
 }
 
+// BeginGC starts a garbage collection session and returns its token. DeleteOldLeased
+// accepts only the newest token, and only for `lease` after this call, measured
+// by this machine's own clock. The limit lives on the node, so it holds even if
+// the process that is collecting is paused or stalls.
+func (s *Store) BeginGC(lease time.Duration) uint64 {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		binary.BigEndian.PutUint64(b[:], uint64(time.Now().UnixNano()))
+	}
+	token := binary.BigEndian.Uint64(b[:]) | 1 // never zero
+	s.mu.Lock()
+	s.lease = leaseState{token: token, expires: time.Now().Add(lease)}
+	s.mu.Unlock()
+	return token
+}
+
+// DeleteOldLeased is DeleteOld, allowed only under the current lease.
+func (s *Store) DeleteOldLeased(h Hash, minAge time.Duration, token uint64) (DeleteStatus, int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if token == 0 || token != s.lease.token || !time.Now().Before(s.lease.expires) {
+		return 0, 0, ErrLeaseExpired
+	}
+	return s.deleteOldLocked(h, minAge)
+}
+
 // DeleteOld removes chunk h only if its modification time is at least minAge
-// in the past, by this machine's own clock. It returns the size of the removed
-// chunk. A modification time in the future counts as too young.
+// in the past, by this machine's own clock. It does not check a lease, so
+// production code uses DeleteOldLeased; this exists for tests.
 func (s *Store) DeleteOld(h Hash, minAge time.Duration) (DeleteStatus, int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.deleteOldLocked(h, minAge)
+}
+
+func (s *Store) deleteOldLocked(h Hash, minAge time.Duration) (DeleteStatus, int64, error) {
 	p := s.path(h)
 	info, err := os.Stat(p)
 	if errors.Is(err, os.ErrNotExist) {

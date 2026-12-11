@@ -45,10 +45,16 @@ type Node interface {
 	// List returns up to limit chunk hashes in hash order, strictly after
 	// `after` (from the start if nil), and whether more remain.
 	List(after *store.Hash, limit int) ([]store.Hash, bool, error)
+	// BeginGC starts a garbage collection session on the node and returns its
+	// token. The node accepts DeleteOld only with the newest token, and only for
+	// `lease` after this call, measured by the node's own clock, so a paused or
+	// stalled collector cannot delete late.
+	BeginGC(lease time.Duration) (uint64, error)
 	// DeleteOld deletes each chunk only if it is at least minAge old by the
-	// node's own clock, atomically with respect to HasBatch. It returns the
+	// node's own clock, atomically with respect to HasBatch, and only under the
+	// lease identified by token (store.ErrLeaseExpired otherwise). It returns the
 	// result for each chunk and the number of bytes freed.
-	DeleteOld(hashes []store.Hash, minAge time.Duration) ([]store.DeleteStatus, int64, error)
+	DeleteOld(hashes []store.Hash, minAge time.Duration, token uint64) ([]store.DeleteStatus, int64, error)
 }
 
 // LocalNode is a Node backed by a local chunk store.
@@ -122,6 +128,11 @@ func place(nodes []Node, h store.Hash, r int) []Node {
 type Cluster struct {
 	nodes []Node
 	r, w  int
+
+	// Parallel runs fn(0), ..., fn(n-1), possibly concurrently, and returns
+	// when all have finished. nil means one goroutine per call. The simulator
+	// sets it to a plain loop so that runs are deterministic.
+	Parallel func(n int, fn func(i int))
 }
 
 // New creates a cluster. It needs 1 <= writeQuorum <= replicas <= len(nodes)
@@ -249,24 +260,19 @@ func (b *batch) resolve() error {
 		err     error
 	}
 	answers := make([]answer, len(ids))
-	var wg sync.WaitGroup
-	for k, id := range ids {
-		wg.Add(1)
-		go func(k int, id string) {
-			defer wg.Done()
-			idx := asked[id]
-			hashes := make([]store.Hash, len(idx))
-			for j, i := range idx {
-				hashes[j] = items[i].hash
-			}
-			present, err := nodeByID[id].HasBatch(hashes)
-			if err == nil && len(present) != len(hashes) {
-				err = fmt.Errorf("node %s answered %d of %d hashes", id, len(present), len(hashes))
-			}
-			answers[k] = answer{present: present, err: err}
-		}(k, id)
-	}
-	wg.Wait()
+	b.c.each(len(ids), func(k int) {
+		id := ids[k]
+		idx := asked[id]
+		hashes := make([]store.Hash, len(idx))
+		for j, i := range idx {
+			hashes[j] = items[i].hash
+		}
+		present, err := nodeByID[id].HasBatch(hashes)
+		if err == nil && len(present) != len(hashes) {
+			err = fmt.Errorf("node %s answered %d of %d hashes", id, len(present), len(hashes))
+		}
+		answers[k] = answer{present: present, err: err}
+	})
 
 	reachable := make([]int, len(items))
 	have := make([]int, len(items))
@@ -328,15 +334,9 @@ func (b *batch) flush() error {
 	sort.Strings(ids)
 
 	errs := make([]error, len(ids))
-	var wg sync.WaitGroup
-	for i, id := range ids {
-		wg.Add(1)
-		go func(i int, id string) {
-			defer wg.Done()
-			errs[i] = nodeByID[id].PutBatch(perNode[id])
-		}(i, id)
-	}
-	wg.Wait()
+	b.c.each(len(ids), func(i int) {
+		errs[i] = nodeByID[ids[i]].PutBatch(perNode[ids[i]])
+	})
 
 	failed := make(map[string]error)
 	for i, id := range ids {
@@ -379,3 +379,30 @@ func (b *batch) Abort() {
 func (b *batch) Written() (int, int64) { return b.newChunks, b.newBytes }
 
 var _ store.ChunkStore = (*Cluster)(nil)
+
+// each runs fn(0..n-1) through c.Parallel, or concurrently if it is nil.
+func (c *Cluster) each(n int, fn func(i int)) {
+	if c.Parallel != nil {
+		c.Parallel(n, fn)
+		return
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			fn(i)
+		}(i)
+	}
+	wg.Wait()
+}
+
+// Replicas returns the IDs of the nodes that should hold chunk h, best first.
+func (c *Cluster) Replicas(h store.Hash) []string {
+	ns := place(c.nodes, h, c.r)
+	out := make([]string, len(ns))
+	for i, n := range ns {
+		out[i] = n.ID()
+	}
+	return out
+}

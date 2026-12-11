@@ -3,23 +3,27 @@ package cluster
 import (
 	"errors"
 	"fmt"
-	"sync"
 	"time"
 
 	"github.com/amitkhedar30/dedupstore/internal/store"
 )
+
+// BeginGC starts a garbage collection session on this node's store.
+func (n *LocalNode) BeginGC(lease time.Duration) (uint64, error) {
+	return n.s.BeginGC(lease), nil
+}
 
 // List returns up to limit chunk hashes in hash order, strictly after `after`.
 func (n *LocalNode) List(after *store.Hash, limit int) ([]store.Hash, bool, error) {
 	return n.s.List(after, limit)
 }
 
-// DeleteOld deletes each chunk only if it is at least minAge old.
-func (n *LocalNode) DeleteOld(hashes []store.Hash, minAge time.Duration) ([]store.DeleteStatus, int64, error) {
+// DeleteOld deletes each chunk only if it is at least minAge old, under the lease.
+func (n *LocalNode) DeleteOld(hashes []store.Hash, minAge time.Duration, token uint64) ([]store.DeleteStatus, int64, error) {
 	out := make([]store.DeleteStatus, len(hashes))
 	var freed int64
 	for i, h := range hashes {
-		st, size, err := n.s.DeleteOld(h, minAge)
+		st, size, err := n.s.DeleteOldLeased(h, minAge, token)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -29,12 +33,12 @@ func (n *LocalNode) DeleteOld(hashes []store.Hash, minAge time.Duration) ([]stor
 	return out, freed, nil
 }
 
-// now is the clock GC uses to enforce its deadline. Tests replace it.
+// now is the clock GC uses to enforce its own deadline. Tests replace it.
 var now = time.Now
 
-// ErrGCTooSlow means GC stopped because it ran longer than half the grace
-// period. See GC for why that limit exists.
-var ErrGCTooSlow = errors.New("cluster: garbage collection ran longer than half the grace period and stopped; chunks written meanwhile could otherwise be deleted")
+// ErrGCTooSlow means GC stopped because its lease ran out (or a newer GC took
+// over). Nothing is lost: run it again.
+var ErrGCTooSlow = errors.New("cluster: garbage collection ran past its lease and stopped; run it again")
 
 const (
 	gcListPage    = 16384 // hashes per List call
@@ -44,21 +48,34 @@ const (
 // GCOptions controls a garbage collection run.
 type GCOptions struct {
 	// Grace is the minimum age a chunk must have (by its node's clock) before
-	// it may be deleted. It must be at least twice the longest backup.
+	// it may be deleted.
 	Grace time.Duration
-	// Delete makes GC delete garbage. Without it GC only reports.
+	// Lease is how long each node lets this run delete, counted by the node's own
+	// clock from the moment it was told to begin. It must be shorter than Grace.
+	// Zero means Grace/2.
+	Lease time.Duration
+	// Delete makes GC delete garbage. Without it GC only reports, and takes no lease.
 	Delete bool
 	// Force allows GC to proceed when no snapshot references any chunk even
 	// though nodes hold chunks.
 	Force bool
+	// Now is the clock GC uses for its own deadline. nil means the real clock.
+	Now func() time.Time
+}
+
+func (o GCOptions) clock() time.Time {
+	if o.Now != nil {
+		return o.Now()
+	}
+	return now()
 }
 
 // GCReport describes what a GC run found and did. Counts are chunk copies on
 // nodes, except LiveChunks, which counts distinct chunks.
 type GCReport struct {
-	LiveChunks int   // distinct chunks referenced by snapshots
+	LiveChunks int   // distinct chunks referenced by snapshots or pending records
 	Scanned    int   // chunk copies found on reachable nodes
-	Garbage    int   // copies not referenced by any snapshot
+	Garbage    int   // copies not referenced by anything
 	Deleted    int   // garbage copies deleted
 	TooYoung   int   // garbage copies kept because they are younger than the grace period
 	Gone       int   // garbage copies that disappeared before they could be deleted
@@ -76,35 +93,52 @@ type gcNodeResult struct {
 	err                                       error
 }
 
-// GC deletes chunks that no snapshot references.
+// GC deletes chunks that nothing references.
 //
-// loadLive returns the hashes referenced by every snapshot. GC records the
-// time before calling it, so any snapshot published later is simply not seen.
+// The order of operations is the safety argument:
+//  1. every node starts a lease, and from then on accepts deletions from this
+//     run only until the lease runs out, by the node's own clock;
+//  2. only then does loadLive read what is referenced (pending records first,
+//     then published snapshots);
+//  3. then each node is swept, under its lease.
+//
+// Why a backup running at the same time is safe. A backup writes a pending
+// record, then pins its chunks (refreshing them on at least a write quorum of
+// replicas), then publishes. If its record was written before step 2 read the
+// records, GC sees it and keeps its chunks. If it was written after, its pin
+// happens after step 1 started, so the pinned copies are younger than the
+// lease on that node, and the lease is shorter than the grace period, so they
+// cannot be old enough to delete. If GC is paused, the lease runs out on the
+// nodes, whatever the paused process believes about the time.
+//
 // If loadLive fails, nothing is deleted: an unreadable snapshot must never be
 // mistaken for one that references nothing.
-//
-// Why this is safe against a backup running at the same time:
-//   - A backup refreshes (touches) every chunk it finds already stored, and
-//     every chunk it writes is new, so everything a backup relies on has a
-//     modification time no older than the backup's start.
-//   - A backup refuses to publish a snapshot if it ran for half the grace
-//     period or longer.
-//   - Nodes delete a chunk only if it is at least Grace old, and do the age
-//     check and the delete atomically with respect to the touch.
-//   - GC stops sweeping once half the grace period has passed since it began.
-//
-// A chunk used by a snapshot published after GC began was touched or written
-// less than half a grace period before that publish, and GC deletes nothing
-// later than half a grace period after it began, so at deletion time the chunk
-// is younger than the grace period and is kept.
 func (c *Cluster) GC(loadLive func() ([]store.Hash, error), opt GCOptions) (GCReport, error) {
 	var rep GCReport
 	if opt.Grace <= 0 {
 		return rep, errors.New("cluster: the grace period must be positive")
 	}
-	mark := now()
-	deadline := mark.Add(opt.Grace / 2)
+	lease := opt.Lease
+	if lease <= 0 {
+		lease = opt.Grace / 2
+	}
+	if lease >= opt.Grace {
+		return rep, fmt.Errorf("cluster: the lease (%v) must be shorter than the grace period (%v)", lease, opt.Grace)
+	}
+	mark := opt.clock()
+	deadline := mark.Add(lease)
 
+	// 1. A lease on every node, before anything is read. A dry run deletes
+	// nothing, so it takes no lease and cannot disturb a real run.
+	tokens := make([]uint64, len(c.nodes))
+	leaseErrs := make([]error, len(c.nodes))
+	if opt.Delete {
+		c.each(len(c.nodes), func(i int) {
+			tokens[i], leaseErrs[i] = c.nodes[i].BeginGC(lease)
+		})
+	}
+
+	// 2. What is referenced.
 	liveList, err := loadLive()
 	if err != nil {
 		return rep, fmt.Errorf("cluster: cannot tell which chunks are referenced, so nothing was deleted: %w", err)
@@ -118,21 +152,16 @@ func (c *Cluster) GC(loadLive func() ([]store.Hash, error), opt GCOptions) (GCRe
 	if len(live) == 0 && !opt.Force {
 		for _, n := range c.nodes {
 			if hs, _, err := n.List(nil, 1); err == nil && len(hs) > 0 {
-				return rep, fmt.Errorf("cluster: no snapshot references any chunk, but node %s holds chunks; refusing to treat all of them as garbage (wrong repository? pass force to override)", n.ID())
+				return rep, fmt.Errorf("cluster: nothing references any chunk, but node %s holds chunks; refusing to treat all of them as garbage (wrong repository? pass force to override)", n.ID())
 			}
 		}
 	}
 
+	// 3. The sweep.
 	results := make([]gcNodeResult, len(c.nodes))
-	var wg sync.WaitGroup
-	for i, n := range c.nodes {
-		wg.Add(1)
-		go func(i int, n Node) {
-			defer wg.Done()
-			results[i] = gcNode(n, live, opt, deadline)
-		}(i, n)
-	}
-	wg.Wait()
+	c.each(len(c.nodes), func(i int) {
+		results[i] = gcNode(c.nodes[i], tokens[i], leaseErrs[i], live, opt, deadline)
+	})
 
 	tooSlow := false
 	for i, n := range c.nodes {
@@ -162,18 +191,27 @@ func (c *Cluster) GC(loadLive func() ([]store.Hash, error), opt GCOptions) (GCRe
 
 // gcNode lists one node's chunks page by page and deletes the unreferenced
 // ones in batches, so memory stays bounded.
-func gcNode(n Node, live map[store.Hash]struct{}, opt GCOptions, deadline time.Time) gcNodeResult {
+func gcNode(n Node, token uint64, leaseErr error, live map[store.Hash]struct{}, opt GCOptions, deadline time.Time) gcNodeResult {
 	var res gcNodeResult
+	if opt.Delete && leaseErr != nil {
+		res.err = fmt.Errorf("could not start a garbage collection session: %w", leaseErr)
+		return res
+	}
 	var toDelete []store.Hash
 
 	sweep := func() error {
 		if len(toDelete) == 0 {
 			return nil
 		}
-		if now().After(deadline) {
+		// Not needed for safety (the node enforces the lease), but it saves
+		// requests that would be refused anyway.
+		if opt.clock().After(deadline) {
 			return ErrGCTooSlow
 		}
-		st, freed, err := n.DeleteOld(toDelete, opt.Grace)
+		st, freed, err := n.DeleteOld(toDelete, opt.Grace, token)
+		if errors.Is(err, store.ErrLeaseExpired) {
+			return ErrGCTooSlow
+		}
 		if err != nil {
 			return err
 		}
