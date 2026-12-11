@@ -95,3 +95,14 @@ func TestMetaNoAnswerMutantIsQuietWithoutFaults(t *testing.T) {
 		}
 	}
 }
+
+// Seed 1379 of meta-chaos once failed R3 because the check demanded that a
+// leader of term 25, elected on a delayed vote after term 26 already had a
+// leader, hold an entry that term 26 had committed. Leader completeness only
+// concerns entries committed in lower terms. The seed must stay clean.
+func TestMetaStaleLeaderElectedOnDelayedVote(t *testing.T) {
+	cfg, _ := ConfigByName("meta-chaos")
+	if res := Run(1379, cfg, Options{}); res.Err != nil {
+		t.Fatal(res.Err)
+	}
+}
