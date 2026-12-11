@@ -8,17 +8,23 @@ import (
 	"time"
 
 	"github.com/amitkhedar30/dedupstore/internal/raftsim"
+	"github.com/amitkhedar30/dedupstore/internal/wal"
 )
 
 // runSimulateRaft implements:
 //
 //	dedup simulate-raft [--seeds N] [--start S] [--nodes 3|5] [--mutant NAME]
 //	                    [--catalog [--no-collisions]] [--untuned]
+//	                    [--wal [--wal-bug no-sync|no-checksum]]
 //	                    [--keep-going] [--seed S [--trace]]
 //
 // --catalog runs the replicated catalog and checks the clients' history for
 // linearizability. The catalog mutants (stale-read, no-finished-ids,
 // reply-on-append, non-idempotent-put) switch it on by themselves.
+//
+// --wal makes each node's log a real write-ahead log on a file that tears and
+// corrupts its unsynced tail when the node crashes. --wal-bug plants a bug in
+// that log (it implies --wal) and the run must then find a violation.
 func runSimulateRaft(args []string) error {
 	seeds, start, nodes := 1000, int64(1), 3
 	var single int64
@@ -26,6 +32,7 @@ func runSimulateRaft(args []string) error {
 	mutName := ""
 	untuned := false
 	catalog, noCollisions := false, false
+	useWAL, walBug := false, ""
 
 	value := func(i *int) (string, error) {
 		if *i+1 >= len(args) {
@@ -88,6 +95,17 @@ func runSimulateRaft(args []string) error {
 			catalog = true
 		case "--no-collisions":
 			noCollisions = true
+		case "--wal":
+			useWAL = true
+		case "--wal-bug":
+			v, err := value(&i)
+			if err != nil {
+				return err
+			}
+			if v != "no-sync" && v != "no-checksum" {
+				return fmt.Errorf("bad --wal-bug %q (want no-sync or no-checksum)", v)
+			}
+			walBug, useWAL = v, true
 		case "--trace":
 			trace = true
 		case "--keep-going":
@@ -118,6 +136,10 @@ func runSimulateRaft(args []string) error {
 	}
 	cfg.Nodes = nodes
 	cfg.CatNoCollisions = noCollisions
+	if useWAL {
+		cfg.WAL = true
+		cfg.WALFaults = wal.Faults{NoSync: walBug == "no-sync", NoChecksum: walBug == "no-checksum"}
+	}
 
 	if hasSingle {
 		res := raftsim.Run(single, cfg, raftsim.Options{KeepTrace: trace})
@@ -193,7 +215,17 @@ func runSimulateRaft(args []string) error {
 		if noCollisions {
 			replay += " --no-collisions"
 		}
+		if walBug != "" {
+			replay += " --wal-bug " + walBug
+		} else if useWAL {
+			replay += " --wal"
+		}
 		fmt.Printf("replay: %s --seed %d --trace\n", replay, failing[0])
+	}
+	if walBug != "" && mutName == "" {
+		if violations == 0 {
+			return fmt.Errorf("the planted WAL bug %q was not caught in %d seeds", walBug, ran)
+		}
 	}
 	if mutName != "" {
 		if violations == 0 {

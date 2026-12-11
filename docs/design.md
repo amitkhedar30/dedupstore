@@ -537,3 +537,25 @@ For comparison, `default` published 18,030 backups in the same 1,000 seeds, and 
 2. Two planted bugs are caught by that test: `NoSync` (done before the fsync) within the first 100 runs; `NoChecksum` (trust any record whose length fits) only when a crash leaves garbage, so later, within 2,000 runs.
 3. The Raft simulator with the WAL on `MemFile` in place of its abstract disk, 3,000 seeds with the 2a fault set (torn writes now at byte granularity): R1 to R5, D1, C1, R4 all hold, and the catalog sweep is clean as well.
 4. No claim about speed on real files until it is measured.
+
+#### 3a results
+
+**Property test, `internal/wal`** (`go test -race`, 20,000 random crash lives, 11 s). The honest log: no violation. Planted bugs: `NoSync` caught at run 1, `NoChecksum` caught at run 2. Both are inside the predicted limits (100 and 2,000), but earlier than guessed for `NoChecksum`; I expected garbage to be needed more often. Prediction 1 held. Prediction 2 held (limits, not the speed of catching).
+
+Other tests: every byte position of a torn tail with garbage lengths 0, 1, 5 and 20 recovers to the last whole record; a whole, valid, nonsensical record gives `ErrCorrupt` rather than a silent cut; `OSFile` round trip on a real file.
+
+**Raft simulator on the WAL** (new invariant W1: after a crash the log recovers to what was durable plus some prefix of the writes in flight; hard state included). `--wal` runs it, `--wal-bug` plants a bug in the log, and the replay line repeats the flag. Fault model: the 2a set (partitions, drops, duplicates, delays, crashes, killed leaders, slow and torn disk writes), with torn writes now cut at any byte and half of them followed by garbage. Seeds 1 to 3,000 each:
+
+| run | seeds | violations | torn writes seen |
+|---|---|---|---|
+| plain Raft, 3 nodes | 3,000 | 0 | 1,737 |
+| catalog (linearizability checked), 3 nodes | 3,000 | 0 | 881 |
+| plain Raft, 5 nodes | 1,000 | 0 | 759 |
+
+Prediction 3 held for these seeds and this fault model; it says nothing about other seeds or about real disks. With the WAL off, 3,000 plain and 500 catalog seeds give byte-identical activity totals to commit a5e4ab3, so adding the WAL changed nothing for the abstract disk.
+
+Planted WAL bugs in the simulator: `NoChecksum` caught at seed 9 by W1 (recovered hard state has vote 15 where 1 was durable); `NoSync` caught at seed 1 by D1 (a node believed its entry durable and the disk had nothing).
+
+**Wrong first try, kept here on purpose.** My first integration did not catch `NoSync` in 3,000 seeds. The simulator completed each write on its own schedule and ignored the WAL's `done` callback, so a log that acknowledges early was never believed. Fix: the simulator now hands the driver the WAL's own `done`, and the simulated sync completion is what makes an honest WAL call it. Until that change the test passed for the wrong reason: a check that cannot fail on a bug is not evidence.
+
+**Limits.** No compaction. Only crash and torn-tail faults are modelled: no bit rot inside synced data, no lost directory entry, no reordering of writes across files (there is one file). `OSFile` panics on an fsync error instead of retrying, since a failed fsync can drop dirty pages. Real-disk behaviour of `OSFile` is covered by a round-trip test only; no crash testing on real hardware, and no timing numbers.

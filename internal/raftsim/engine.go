@@ -18,6 +18,7 @@ import (
 
 	"github.com/amitkhedar30/dedupstore/internal/catalog"
 	"github.com/amitkhedar30/dedupstore/internal/raft"
+	"github.com/amitkhedar30/dedupstore/internal/wal"
 )
 
 // Config describes one kind of run. All times are virtual milliseconds.
@@ -53,7 +54,13 @@ type Config struct {
 	FinalDurationMs int64
 
 	WriteDelayMaxMs int // a write takes between 1 and this many ms to become durable
-	SyncDelayMaxMs  int // the lying disk's hard state becomes durable this late, at most
+
+	// WAL: each node's log is a real wal.WAL on a crash-simulating file instead of the
+	// abstract disk. A crash cuts the file at a random byte, and the node restarts from
+	// what the WAL recovers. WALFaults plants bugs in the WAL.
+	WAL            bool
+	WALFaults      wal.Faults
+	SyncDelayMaxMs int // the lying disk's hard state becomes durable this late, at most
 
 	// Catalog mode: clients run a replicated catalog on top of the Raft group, and
 	// the history they see is checked for linearizability. The client network is

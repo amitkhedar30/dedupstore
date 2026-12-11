@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 )
 
 // OSFile is a File on disk. Sync runs fsync on a separate goroutine and then calls
@@ -14,6 +15,8 @@ type OSFile struct {
 	post func(func())
 	reqs chan func()
 	quit chan struct{}
+	once sync.Once
+	cerr error
 }
 
 var _ File = (*OSFile)(nil)
@@ -85,7 +88,10 @@ func (o *OSFile) TruncateTo(size int64) error {
 
 // Close implements File. It waits for syncs already asked for.
 func (o *OSFile) Close() error {
-	close(o.reqs)
-	<-o.quit
-	return o.f.Close()
+	o.once.Do(func() {
+		close(o.reqs)
+		<-o.quit
+		o.cerr = o.f.Close()
+	})
+	return o.cerr
 }

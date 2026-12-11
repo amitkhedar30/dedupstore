@@ -1,6 +1,9 @@
 package raftsim
 
-import "github.com/amitkhedar30/dedupstore/internal/raft"
+import (
+	"github.com/amitkhedar30/dedupstore/internal/raft"
+	"github.com/amitkhedar30/dedupstore/internal/wal"
+)
 
 type diskState struct {
 	hs  raft.HardState
@@ -33,16 +36,34 @@ type simStorage struct {
 
 	lying bool
 	volHS raft.HardState // lying disk: the hard state as the node last saved it
+
+	// WAL mode (Config.WAL): the node's log really is a wal.WAL on a crash-simulating
+	// file. durable is then the model of what the file holds. Every crash reopens the
+	// file from the bytes that survived, checks the recovered state against the model
+	// (invariant W1), and the node restarts from the recovered state.
+	mf   *wal.MemFile
+	wl   *wal.WAL
+	pend []*simWrite // WAL mode: writes appended to the file whose sync has not finished
 }
 
 type simWrite struct {
-	rd   raft.Ready
-	done func()
+	rd    raft.Ready
+	done  func()
+	acked bool // WAL mode: the driver has been told this write is durable
 }
 
 func newStorage(e *Engine, id int, lying bool) *simStorage {
 	d := diskState{hs: raft.HardState{Vote: raft.None}, log: []raft.Entry{{}}}
-	return &simStorage{e: e, id: id, durable: d.clone(), lying: lying, volHS: d.hs}
+	s := &simStorage{e: e, id: id, durable: d.clone(), lying: lying, volHS: d.hs}
+	if e.cfg.WAL && !lying {
+		s.mf = wal.NewMemFile(nil)
+		var err error
+		if s.wl, _, _, err = wal.Open(s.mf, e.cfg.WALFaults); err != nil {
+			e.fail("harness", "node %d: creating the log: %v", id, err)
+		}
+		s.mf.Hold(true)
+	}
+	return s
 }
 
 // records is the number of separately durable pieces in a write.
@@ -103,6 +124,27 @@ func (s *simStorage) Save(rd raft.Ready, done func()) {
 		done() // the lie: the node is told everything is durable
 		return
 	}
+	if s.wl != nil {
+		for _, p := range s.pend {
+			if !p.acked {
+				e.fail("harness", "node %d: a write was started while another is in flight", s.id)
+				return
+			}
+		}
+		w := &simWrite{rd: rd, done: done}
+		s.pend = append(s.pend, w)
+		// The WAL appends the bytes and asks for a sync; it calls back when it believes
+		// the write is durable, which for an honest WAL is when complete runs the sync.
+		s.wl.Save(rd, func() {
+			if !w.acked {
+				w.acked = true
+				w.done()
+			}
+		})
+		d := 1 + int64(e.diskRng.Intn(e.cfg.WriteDelayMaxMs))
+		e.push(&event{at: e.now + d, kind: evWrite, node: s.id, gen: e.nodes[s.id].gen})
+		return
+	}
 	if s.inflight != nil {
 		e.fail("harness", "node %d: a write was started while another is in flight", s.id)
 		return
@@ -114,6 +156,19 @@ func (s *simStorage) Save(rd raft.Ready, done func()) {
 
 // complete runs when the in-flight write finishes.
 func (s *simStorage) complete() {
+	if s.wl != nil {
+		pend := s.pend
+		if len(pend) == 0 {
+			return
+		}
+		s.pend = nil
+		for _, w := range pend {
+			s.applyPrefix(w.rd, records(w.rd))
+			s.checkLogEnd(w.rd)
+		}
+		s.mf.Complete() // the sync finishes; an honest WAL now tells the driver
+		return
+	}
 	w := s.inflight
 	if w == nil {
 		return
@@ -130,6 +185,10 @@ func (s *simStorage) syncHS() { s.durable.hs = s.volHS }
 // crash throws away everything that was not durable. A write in flight leaves a
 // random prefix of its records behind.
 func (s *simStorage) crash() {
+	if s.mf != nil {
+		s.walCrash()
+		return
+	}
 	if w := s.inflight; w != nil {
 		total := records(w.rd)
 		k := s.e.diskRng.Intn(total + 1)
@@ -139,4 +198,72 @@ func (s *simStorage) crash() {
 		s.e.trace.add(true, "t=%d node %d crashed with a write in flight: %d of %d records are durable", s.e.now, s.id, k, total)
 	}
 	s.volHS = s.durable.hs
+}
+
+// walCrash is crash for WAL mode. The file keeps a random prefix of the bytes of
+// the write in flight (cut at any byte, with garbage after it half the time); the
+// log is then reopened as a restarting process would. What it recovers must be
+// the model's durable state plus some prefix of the records of that write (W1);
+// it becomes the node's disk.
+func (s *simStorage) walCrash() {
+	e := s.e
+	before := s.durable.clone()
+	pend := s.pend
+	s.pend = nil
+	s.mf.Crash(e.diskRng)
+	nf := wal.NewMemFile(s.mf.Durable())
+	wl, hs, log, err := wal.Open(nf, e.cfg.WALFaults)
+	if err != nil {
+		e.fail("W1", "node %d: the log cannot be recovered after a crash: %v", s.id, err)
+		return
+	}
+	nf.Hold(true)
+	s.mf, s.wl = nf, wl
+	got := diskState{hs: hs, log: append([]raft.Entry{{}}, log...)}
+
+	// The writes whose sync had not finished, as one sequence of records.
+	total := 0
+	for _, w := range pend {
+		total += records(w.rd)
+	}
+	ok := false
+	for k := 0; k <= total && !ok; k++ {
+		s.durable = before.clone()
+		left := k
+		for _, w := range pend {
+			n := records(w.rd)
+			if left < n {
+				s.applyPrefix(w.rd, left)
+				left = 0
+				break
+			}
+			s.applyPrefix(w.rd, n)
+			left -= n
+		}
+		ok = sameDisk(got, s.durable)
+	}
+	if !ok {
+		e.fail("W1", "node %d: after a crash the log recovers as hs=%+v with %d entries, which is not what was durable (hs=%+v, %d entries) plus a prefix of the writes in flight",
+			s.id, got.hs, len(got.log)-1, before.hs, len(before.log)-1)
+		return
+	}
+	if total > 0 {
+		e.stats.TornWrites++
+		e.trace.add(true, "t=%d node %d crashed with a write in flight: the log recovered with %d entries", e.now, s.id, len(got.log)-1)
+	}
+	s.durable = got
+	s.volHS = got.hs
+}
+
+func sameDisk(a, b diskState) bool {
+	if a.hs != b.hs || len(a.log) != len(b.log) {
+		return false
+	}
+	for i := range a.log {
+		x, y := a.log[i], b.log[i]
+		if x.Term != y.Term || x.Index != y.Index || x.Type != y.Type || string(x.Data) != string(y.Data) {
+			return false
+		}
+	}
+	return true
 }
