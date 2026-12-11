@@ -35,7 +35,7 @@ func runDeleteSnapshot(args []string) error {
 		return fmt.Errorf("usage: dedup delete-snapshot <repo> <snapshot-id>")
 	}
 	// Only the snapshot directory is used, so no chunk store is needed.
-	repo, err := backup.OpenRepoWithChunks(args[0], nil)
+	repo, err := openRepoWithChunks(args[0], nil)
 	if err != nil {
 		return err
 	}
@@ -106,7 +106,7 @@ func runGC(args []string) error {
 	if err != nil {
 		return err
 	}
-	repo, err := backup.OpenRepoWithChunks(pos[0], cl)
+	repo, err := openRepoWithChunks(pos[0], cl)
 	if err != nil {
 		return err
 	}

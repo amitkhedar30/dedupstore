@@ -36,7 +36,7 @@ func runScrub(args []string) error {
 	if err != nil {
 		return err
 	}
-	repo, err := backup.OpenRepoWithChunks(pos[0], cl)
+	repo, err := openRepoWithChunks(pos[0], cl)
 	if err != nil {
 		return err
 	}

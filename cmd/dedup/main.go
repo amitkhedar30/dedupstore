@@ -26,6 +26,13 @@ const usage = `usage:
   chunk node (run one per node):
     dedup node <id> <datadir> <host:port>
 
+  metadata group (replicated snapshot records; run one per node, 3 or more):
+    dedup meta <id> <datadir> <addr0,addr1,addr2>
+    With DEDUP_META=addr0,addr1,addr2 set, cluster-backup, cluster-restore,
+    cluster-scrub, gc, delete-snapshot and list keep their snapshot records in
+    that group instead of in <repo>. DEDUP_META_TIMEOUT (default 5s) is how long
+    one request waits for an answer.
+
   cluster (snapshots stored in <repo>, chunks stored on the nodes):
     dedup cluster-backup  <repo> <srcdir> <nodes>
     dedup cluster-restore <repo> <snapshot-id> <destdir> <nodes>
@@ -87,7 +94,13 @@ func run(args []string) error {
 		if len(args) != 2 {
 			return usageErr()
 		}
-		repo, err := backup.OpenRepo(args[1])
+		var repo *backup.Repo
+		var err error
+		if metaAddrs() != nil {
+			repo, err = openRepoWithChunks(args[1], nil)
+		} else {
+			repo, err = backup.OpenRepo(args[1])
+		}
 		if err != nil {
 			return err
 		}
@@ -99,6 +112,8 @@ func run(args []string) error {
 			fmt.Println(id)
 		}
 		return nil
+	case "meta":
+		return runMeta(args[1:])
 	case "node":
 		if len(args) != 4 {
 			return usageErr()
@@ -149,7 +164,7 @@ func openClusterRepo(repoDir, nodeSpec string) (*backup.Repo, func(), error) {
 		closeNodes()
 		return nil, nil, err
 	}
-	repo, err := backup.OpenRepoWithChunks(repoDir, cl)
+	repo, err := openRepoWithChunks(repoDir, cl)
 	if err != nil {
 		closeNodes()
 		return nil, nil, err
