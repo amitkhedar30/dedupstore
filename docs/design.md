@@ -475,3 +475,51 @@ With collisions off, a trace of seed 3 shows the designed path: a client's `PutP
 6. A run takes at least twice as long as the same seed in `chaos`, because every catalog call now yields to the scheduler many times.
 
 **Not predicted, to be measured:** how many steps a catalog call takes, and what fraction of the group's history the linearizability checker can finish within its budget.
+
+### 2b-3 results
+
+**How it was run.** The glue was developed and debugged on seeds 1 to 300. The numbers below are from **fresh seeds 1001 to 2000**, 1,000 per configuration, all on one binary built after the last fix. Fault model: the chunk-store faults of the base configuration (node crashes, lost calls, disk loss, corruption, unreadable snapshot store, clock jumps, pauses, stalls) plus, for the metadata group, 3 nodes with crashes that tear the write in flight, partitions, lost, duplicated and delayed messages, crashes right after a vote, and a client network that loses, duplicates and delays requests. A catalog call retries every 300 ms (virtual), follows a leader hint at once, and gives up after 1.5 s; a write that gave up is unknown.
+
+**Clean runs (no planted bug).** 1,000 seeds each, **0 violations in all four** of `meta`, `meta-chaos`, `meta-stalls`, `meta-outage`; `default` and `chaos` (directory catalog) also 0 of 1,000. Every check ran in every one of them: S1, I1, I2, S2 to S7, R1 to R5, C1, D1, and R4 on the whole history of catalog calls. The linearizability checker finished every history (0 give-ups; the longest history had 137 calls).
+
+| | meta | meta-chaos | meta-stalls | meta-outage |
+|---|---|---|---|---|
+| backups published | 18,028 | 9,003 | 6,940 | 960 |
+| backups reported unknown | 0 | 1,372 | 1,695 | 1,037 |
+| of those, later found published | 0 | 224 | 186 | 127 |
+| catalog calls that got no answer | 0 | 8,021 | 10,225 | 24,475 |
+| GC runs that stopped, catalog silent | 0 | 1,387 | 2,027 | 6,147 (of 7,791) |
+| pending records left by a silent catalog | 0 | 1,626 | 1,985 | 1,447 |
+| group elections / crashes / partitions | 1,000 / 0 / 0 | 30,601 / 50,257 / 32,481 | 67,197 / 111,362 / 72,079 | 12,420 / 64,983 / 40,531 |
+
+For comparison, `default` published 18,030 backups in the same 1,000 seeds, and `chaos` 13,588.
+
+**Planted bugs in the metadata path** (1,000 seeds each; "harness" means the simulator's own assumption broke, and does not count as caught):
+
+| bug | config | seeds that fired | by |
+|---|---|---|---|
+| `meta-no-answer-is-no` (a promote with no answer is reported "not published") | meta-outage | 117 | S3 117 |
+| the same, as a control | meta (nothing goes unanswered) | **0** | |
+| `meta-reply-on-append` (leader answers before commit) | meta-chaos | 981 | S3 968, R4 9, S6 4 |
+| `meta-stale-read` (leader answers a read without the log) | meta-chaos | 21 | R4 15, S2 6 |
+| `meta-no-finished-ids` (state machine forgets finished IDs) | meta-chaos | 59 | R4 50, S3 4, S7 4, S6 1 |
+| `meta-non-idempotent-put` (a repeated put is not recognised) | meta-chaos | 224 (and 47 harness) | R4 85, S3 82, S2 40, S7 16, S6 1 |
+
+**Predictions against what happened.**
+1. *All invariants hold; expect a false alarm from my own glue first.* Held, and the glue did misfire, several times, before the first clean sweep: (a) the lingering-pending rule matched backups by client name, so an earlier backup's leftover record was blamed on a later one (S3 false alarm; fixed by tracking each record's backup); (b) a catalog call to a follower waited for its 300 ms retry timer instead of following the leader hint, so even the fault-free `meta` configuration had calls that got no answer in 1.5 s (fixed in the simulated client, as a real client library follows hints); (c) the linearizability checker ran out of memory (8 GB) on a few `meta-outage` histories, see below; (d) one real surprise, below.
+2. *`meta` has no unknown backups and about the same number of published backups as `default`.* Held: 0 unknown, 18,028 against 18,030.
+3. *`meta-chaos`: 1 to 10 % of backups unknown, a quarter to three quarters of those turn out published.* Half right. 1,372 of about 17,990 backups (7.6 %) were unknown. But only **224 of the 1,372 (16 %)** were found published later, below my range. **Wrong.** Most unknown backups never got as far as a committed promote.
+4. *`meta-outage` has at least 1.5 times as many failing or unknown backups as `meta-chaos`, GC runs that stop without deleting, no data loss.* Held: 17,055 against 8,989 (1.9 times); 6,147 of 7,791 GC runs stopped, each of which the simulator checks deleted nothing; no S1 or I1 violation.
+5. *Planted bugs.* `meta-no-answer-is-no`: held (S3 in 117 of 1,000, 0 in the control). `meta-reply-on-append`: held (981 of 1,000, far above 20 %), though mostly caught by S3 at the system level, and by R4 in only 9. `meta-stale-read`: the rate held (21 of 1,000, below 5 %) but the reason I gave was **wrong**. I predicted that turning a stale read into data loss needs the grace period to pass. In fact GC cannot be hurt by it at all: GC's read, `ExpireAndRead`, is a command that goes through the log, and only `Get` and `List` can be stale. What a stale read does here is make a restore fail ("not found" for a published snapshot), which is how S2 caught 6 of the 21; R4 caught 15. Never S1 or I1, as predicted.
+6. *A run takes at least twice as long as the same seed in `chaos`.* **Wrong.** 1,000 seeds took 112 s in `meta-chaos` against 92 s in `chaos`: 1.2 times. The scheduler takes 2.1 times as many steps (895,209 against 428,635), but the cost is dominated by other things.
+
+**A fresh-seed violation that was not a bug in Raft.** Seed 1379 of `meta-chaos` failed R3 (leader completeness): node 0 became leader of term 25, on a vote that arrived late, after node 2 had been elected for term 26 and had committed an entry at index 15; node 0's own term-25 entry at index 15 differed from it. The Raft paper (5.4.3) promises only that a leader holds the entries committed in *lower* terms, and node 0 held every entry up to index 14. The check had been written to cover all committed entries, which is stricter than the design, so I narrowed it to entries committed in terms lower than the leader's (rule 4: only where the check is provably stricter than the design). After the change, the Raft mutants that R3 catches (`no-uptodate-check`, `truncate-on-stale`) are still caught at the same seeds, seed 1379 is a regression test, and the first sweep of this experiment, which had 1 violation in 1,000 `meta-chaos` seeds, was thrown away and redone on one binary rather than reported as a mix.
+
+**Linearizability at the system level, and its limit.** With many calls that got no answer, the free "unknown" treatment of the checker blew up (3 minutes and 4 GB for one seed). I changed two things. (1) The memo is now 128-bit hashes with a hard cap of 6 million entries, so it can give up but cannot exhaust memory; it still reports a give-up as such. (2) For calls made by the backup system (not the pure group workload of 2a-2, which keeps the old treatment), a call whose client has no trustworthy answer is checked as an operation that took effect when the group's log says its first application committed, with the result of that application; one that never committed is left out. That is **weaker as evidence about Raft** (it trusts the log for whether and when a request took effect) and **stronger as a detector**, because an unknown call can no longer be used to explain away an inconsistent read. R4 for the group alone was already established in 2a-2 with the free treatment. The system-level R4 answers a different question: whether the calls the real backup, GC and scrub code made were linearizable.
+
+**Findings.**
+- Unknown outcomes are real but mostly resolve to "not published": 16 % of unknown backups turned out published.
+- `ChunkHashes` (used by scrub) lists the snapshots and then loads them one at a time, which a replicated catalog does not make atomic: a snapshot deleted in between makes it fail. 10 % of scrubs in the fault-free `meta` configuration (386 of 3,823) found the listing broken this way and were skipped. A single read, as GC does, would fix it. Not done: it would also change the directory catalog's behaviour. Listed for stage 3.
+- A delete that gets no answer cannot be undone by the caller: the model accepts either outcome for those snapshots (584 in `meta-outage`).
+
+**Limits.** 3 nodes only. The group's storage is the simulated disk, not a real write-ahead log (stage 3). Time in the group follows the simulator's virtual clock, including its jumps, so a run covers on the order of 100 s of group time, with a crash roughly every 1.3 s; that is harsher than the group's own sweep and not a measure of real availability. The client library (retry, hint following, deadline) is simulated, not the real one. The 600-run baseline of the directory configurations is unchanged (identical digests, re-checked after this stage). `cmd/dedup` and the gRPC packages cannot be built in this environment; `cmd/dedup/simulate.go` was compiled alone with a stub, `main.go` was only edited.
