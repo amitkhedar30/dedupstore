@@ -523,3 +523,17 @@ For comparison, `default` published 18,030 backups in the same 1,000 seeds, and 
 - A delete that gets no answer cannot be undone by the caller: the model accepts either outcome for those snapshots (584 in `meta-outage`).
 
 **Limits.** 3 nodes only. The group's storage is the simulated disk, not a real write-ahead log (stage 3). Time in the group follows the simulator's virtual clock, including its jumps, so a run covers on the order of 100 s of group time, with a crash roughly every 1.3 s; that is harsher than the group's own sweep and not a measure of real availability. The client library (retry, hint following, deadline) is simulated, not the real one. The 600-run baseline of the directory configurations is unchanged (identical digests, re-checked after this stage). `cmd/dedup` and the gRPC packages cannot be built in this environment; `cmd/dedup/simulate.go` was compiled alone with a stub, `main.go` was only edited.
+
+## Phase 4, Stage 3: a real log and a real network
+
+### 3a: the write-ahead log (`internal/wal`)
+
+**What it is.** `wal.WAL` implements `raft.Storage` on one append-only file: an 8-byte magic, then records `length, CRC-32C, type, payload` for three record types (hard state, truncation, entry). A Raft `Ready` is written as its records in the order hard state, truncation, entries, in one append and one fsync; `done` runs when the fsync has finished. Recovery reads records until the first one that is not whole or fails its checksum and cuts the file there. A whole, correctly checksummed record that makes no sense (an entry that does not follow the last one) is an error, not a torn tail. The file is accessed through a small `File` interface with two implementations: `OSFile` (fsync on its own goroutine, the caller's event loop is never blocked) and `MemFile`, which crashes like a disk: unsynced bytes are lost, a crash during a sync leaves a prefix cut at **any byte**, and with probability one half garbage after it.
+
+**Not done, on purpose.** No compaction or snapshots: truncated entries stay in the file as dead bytes and the log only grows. Fine for a metadata catalog of this size; a limit, not a feature.
+
+#### Predictions (written before any test of the WAL ran)
+1. A property test that drives the honest WAL on a `MemFile` with random Readys (hard-state changes, truncations, appends) and crashes at random points, 20,000 runs, finds **no** case where the recovered state is not (a) everything acknowledged, plus (b) some prefix of the records of the one write in flight.
+2. Two planted bugs are caught by that test: `NoSync` (done before the fsync) within the first 100 runs; `NoChecksum` (trust any record whose length fits) only when a crash leaves garbage, so later, within 2,000 runs.
+3. The Raft simulator with the WAL on `MemFile` in place of its abstract disk, 3,000 seeds with the 2a fault set (torn writes now at byte granularity): R1 to R5, D1, C1, R4 all hold, and the catalog sweep is clean as well.
+4. No claim about speed on real files until it is measured.
