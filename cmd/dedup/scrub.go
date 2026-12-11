@@ -6,7 +6,6 @@ import (
 	"sort"
 	"time"
 
-	"github.com/amitkhedar30/dedupstore/internal/backup"
 	"github.com/amitkhedar30/dedupstore/internal/cluster"
 )
 
