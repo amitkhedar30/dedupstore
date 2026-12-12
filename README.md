@@ -241,4 +241,4 @@ docs/design.md      design and experiment log
 
 ## License
 
-Not chosen yet.
+This project is licensed under the [MIT License](LICENSE).
