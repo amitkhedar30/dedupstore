@@ -1,3 +1,62 @@
+# DedupStore: design
+
+This document has two parts. Sections 1 to 5 describe the system as it stands. Everything after the heading "Experiment log" is the lab notebook: for each stage, what I predicted, what happened (including wrong predictions), and the limits. Numbers appear in the log, with the machine, the seed count and the fault model, and are not repeated here without them.
+
+## 1. Objective and scope
+
+DedupStore is a backup store: it splits files into chunks, stores each distinct chunk once, replicates it across storage nodes, and records each backup as a snapshot that can be restored byte for byte. Two properties drive the design:
+
+- A snapshot that was reported as published can always be restored, even when processes crash or stall, nodes lose data, and the metadata service is slow or silent.
+- Every claim of that kind is backed by a checker that can fail. The system runs inside a deterministic simulator that injects faults, and planted bugs show the checkers fire.
+
+Not goals: a production backup tool. There is no encryption, authentication or TLS; the node set is fixed; metadata (the replicated catalog) has no snapshots or membership change; symlinks, ownership and mtimes are not recorded.
+
+## 2. Architecture
+
+| Piece | Package | Job |
+|---|---|---|
+| Chunker | `internal/chunker` | content-defined chunking, SHA-256 per chunk |
+| Manifest | `internal/manifest` | JSON record of a snapshot: files, sizes, chunk hashes |
+| Chunk store | `internal/store` | one node's chunks on disk: one file per chunk, named by its hash; group commit; verify; age-checked delete |
+| Cluster | `internal/cluster` | placement, replication, quorum writes, reads with fallback, scrub and repair, garbage collection |
+| Chunk nodes | `internal/nodeserver`, `nodeproto` | a store served over gRPC (`dedup node`) |
+| Backup | `internal/backup` | the backup, restore, delete and GC-read paths over a `Catalog` interface |
+| Catalog | `internal/catalog`, `backup.DirCatalog`, `backup.RaftCatalog` | snapshot records: pending, published, finished IDs |
+| Raft | `internal/raft` | consensus as a pure state machine; a shared `Driver` runs it |
+| WAL | `internal/wal` | the Raft log and hard state on one file, CRC per record |
+| Metadata node | `internal/meta` | a Raft node for real: event loop, WAL on disk, TCP, client |
+| Simulators | `internal/sim`, `raftsim`, `linz` | deterministic fault injection and the checkers |
+
+A backup runs in this order, and the order is the safety argument (section 5): read and chunk the files; write every new chunk and make it durable on a write quorum; write a *pending* record to the catalog; *pin* (confirm every chunk still has at least W good copies and refresh them); *promote* the record to published. Restore reads the manifest, then each chunk from any replica that verifies.
+
+## 3. Chunking and deduplication
+
+Boundaries are chosen by a Gear rolling hash over the content (minimum 2 KiB, target 8 KiB, maximum 64 KiB), not by position, so an insertion early in a file moves only the chunks around it: in the experiment below, 99.91% of chunks were still shared after a one-byte insert, against 0% for fixed 4 KiB blocks. Each chunk is named by its SHA-256, so identical content is stored once and a chunk verifies itself. The Gear table comes from a fixed seed and must never change once data has been backed up, because it would change every boundary.
+
+A manifest lists each file's chunk hashes in order. The unit of deduplication is the chunk; there is no cross-chunk compression. Cost: CDC ran at about half the speed of fixed-size chunking in the benchmark (497 against 1,074 MB/s, in-memory input, one machine), which is still far above disk speed.
+
+## 4. Chunk storage and replication
+
+Chunks are immutable and named by their hash, so replicas need no consensus: any copy that hashes correctly is correct. Placement uses rendezvous hashing, R = 3 replicas out of 5 nodes, write quorum W = 2. A write checks each replica with a batched existence call and writes only to the missing ones, so a repeat backup writes nothing and also repairs under-replicated chunks. A chunk that cannot reach W copies is refused rather than stored short.
+
+Durability on one node comes from ordering, not hope: the chunk file is written, synced, renamed and its directory synced before the snapshot that mentions it can be published. Group commit with parallel fsyncs made that fast (log: 68 min 38 s to 43.3 s on a full kernel tree, one run, cache not controlled). Nodes verify hashes on write; clients verify on every read.
+
+Repair is a scrub: each node re-hashes its own chunks (nothing crosses the network to be checked), the scrubber classifies every chunk referenced by a snapshot as healthy, degraded, lost or unverified, and `--repair` rewrites missing or corrupt copies from a copy that verified good. It never repairs from an unverified source.
+
+## 5. Metadata, garbage collection and consistency
+
+**The hazard.** A backup that finds a chunk already stored skips writing it. If garbage collection (GC) deletes that chunk before the snapshot is published, the snapshot points at nothing, and nobody notices until a restore. Either process can be paused for any length of time. The simulator found this: with injected pauses, a published snapshot lost a chunk in 1,369 of 2,000 seeds (log, Phase 3).
+
+**The protocol that closes it.** (1) A backup writes a pending record before it pins, and GC treats pending records as live. (2) Pin confirms at least W good copies of every chunk and refreshes them. (3) Promote turns the pending record into a published snapshot, and fails if GC has expired the pending record. (4) GC first takes a lease on every node (random token, the node's own clock), then expires old pending records, reads pending and published records, and deletes with `DeleteOld`; each node enforces the lease and the age check itself, under the same lock as the refresh. So a paused GC is stopped by the nodes, and a paused backup is protected by its pending record. No time limit on any process is needed for safety; a stalled backup can fail and be retried, which is a liveness cost.
+
+**Where the records live.** Behind `backup.Catalog`: a directory (`DirCatalog`: `pending/` and `snapshots/` with atomic renames), or a replicated state machine (`RaftCatalog`) reached through a `Submitter`. The replicated catalog's commands are idempotent, and a backup has three outcomes, not two: published, not published, or unknown (the metadata group did not answer). A retried request may be applied more than once, so every reply is read as possibly coming from a repeat, and an unknown backup is resolved by listing, never assumed.
+
+**Consensus.** Raft is a pure state machine (`Tick`, `Step`, `Propose`, `Ready`, `Advance`) with no clock, network or I/O. A shared `Driver` persists each `Ready` in a fixed order (hard state, truncation, entries), then tells the node, then sends its messages, then applies committed entries. The same driver, node, WAL and catalog code run in the simulator and in `dedup meta`. Out of scope: snapshots and log compaction, membership change, pre-vote.
+
+**How the claims are checked.** Whole-system runs use a seeded scheduler and virtual clock: crashes (with torn writes), lost and duplicated messages, partitions, disk loss and corruption, clock jumps and skew, and process stalls. Invariants cover chunks (S1 to S7, I1, I2, I4), Raft (R1 to R5, L1), the log (D1 durability, W1 recovery), replica agreement (C1) and linearizability of the clients' history (R4). A failing seed prints a replay command. Each checker has planted bugs it must catch; the log lists them with seeds. A result without its fault model and seed count is not a result.
+
+# Experiment log
+
 ## Benchmark setup
 - CPU: 12th Gen Intel Core i5-12450H, RAM: 7.6 GiB, WSL2 Ubuntu, Go 1.27.4
 - Input is generated in memory, so throughput covers chunking plus SHA-256 and no disk I/O. It is not end-to-end backup speed.
@@ -88,18 +147,11 @@
 - Each chunk node is a process (`dedup node`) serving a local store over gRPC (Has, PutBatch, Get). The cluster code talks to it through RemoteNode, which implements the same Node interface as the in-process node, so replication logic did not change.
 - Safety: nodes verify hashes on write, clients re-verify on every Get, gRPC NotFound/DataLoss map back to store.ErrNotFound/ErrCorrupt so replica fallback works, PutBatch returns only after the node's group commit, and client batches are split at 8 MiB per RPC (16 MiB message cap).
 - The proto's Has takes a list of hashes, but the client sends one hash per call for now.
-- Subset backup (128 MB, 18,966 new chunks, 5 nodes on localhost, R=3, W=2): [time] s, against 2.9 s for the local repository with 64 fsync workers. Nodes hold [size] together on disk, about [x]x the stored bytes.
+- Subset backup (128 MB, 18,966 new chunks, 5 nodes on localhost, R=3, W=2): 20.5 s in the one run recorded (no three-run baseline), against 2.9 s for the local repository with 64 fsync workers. The nodes hold 383M together on disk, 3x the 127.5 MiB stored, as R=3 implies.
 - Restore over the cluster is byte-identical to the source.
-- Failure demo with real processes: two nodes killed (kill -9), restore succeeded; backup with two nodes down was refused by the write quorum; with one node down a backup succeeded with some chunks at 2 copies, and re-running it after the node came back rewrote [n] chunks to restore 3 copies.
+- Failure demo with real processes: two nodes killed (kill -9), restore succeeded; backup with two nodes down was refused by the write quorum; with one node down a backup succeeded with some chunks at 2 copies, and re-running it after the node came back rewrote 329 chunks to restore 3 copies (full numbers in "Failure demos with real processes" below).
 - Known limits: no TLS or auth (nodes should bind to 127.0.0.1), one Has RPC per chunk per replica, no repair without the source data, fixed node set, one process-level crash tested but not power loss.
 
-
-## Experiment: batched existence checks (cluster path)
-- Baseline (one Has RPC per chunk per replica, about 57,000 calls): [3 runs] s, median [x] s (one earlier run: 20.5 s). Subset: 128 MB, 18,966 new chunks, 5 nodes on localhost, R=3, W=2.
-- Change: queued chunks are resolved in rounds of up to 1,024; each round sends one HasBatch call per node, in parallel. The interface changed from Put (answers immediately) to Add plus Written(), so quorum failures now surface at resolve or Commit instead of at the chunk.
-- Result: [3 runs] s, median [y] s ([x/y]x faster). Output unchanged: 18,966 new chunks, [size] across the nodes, restore byte-identical.
-- Verified by test: 500 chunks cost exactly one HasBatch call per node and zero single Has calls.
-- Failure demos with real processes: two nodes killed (kill -9), restore succeeded; backup with two nodes down was refused ([error text]); with one node down a backup succeeded, and re-running it after the node returned rewrote [n] chunks to restore 3 copies.
 
 ## Experiment: batched existence checks (cluster path)
 - Subset: 128 MB, 18,966 new chunks, 5 nodes on localhost, R=3, W=2.
@@ -597,7 +649,9 @@ Machine: this build container, loopback, `go test -race` for the correctness run
 
 **What I ran, and what I did not.** This environment cannot build `cmd/dedup` (it links the gRPC chunk-node code, which cannot be downloaded here). So:
 - `cmd/dedup/meta.go` was compiled alone, with a small scratch `main` that calls the real `runMeta` and `openRepoWithChunks` and keeps chunks in a local directory. With that binary, as **separate OS processes**: 3 meta nodes; backup 1; `kill -9` node 0 and backup 2; restart 0, `kill -9` node 1 and backup 3; then `kill -9` node 2 as well. That last backup returned an error saying the catalog did not answer and **nothing was published** (it did not claim success). Then `kill -9` of the remaining node, restart of all three from their files: `list` showed all 3 snapshots and the restore of the newest was byte-identical to its source tree. One run, no prediction written first; it is a smoke test, not a measurement. `scripts/meta.sh` was also exercised with that binary (start, status, kill, reset).
-- The edits to `main.go`, `gc.go` and `scrub.go` are a rename of `backup.OpenRepoWithChunks` to a helper with the same signature, plus the `meta` case and the `list` branch. They were **not compiled**. `scripts/demo-meta.sh` was only syntax-checked (`bash -n`); it needs the real binary and the chunk nodes. Run `go build ./... && go vet ./...` and the script on a machine with the module cache before trusting either.
+- The edits to `main.go`, `gc.go` and `scrub.go` (a rename of `backup.OpenRepoWithChunks` to a helper with the same signature, the `meta` case, the `list` branch) could not be compiled in this environment, and `scripts/demo-meta.sh` was only syntax-checked here. Both were then run for real; see the next paragraph.
+
+**Run on the real binary (2026-12-11, the author's machine, WSL2).** `go build ./...`, `go vet ./...` and `go test -short -race ./...` pass, and so did CI on the branch after a fix (a first push failed `go vet` on two unused imports in `gc.go` and `scrub.go`, which the scratch compile could not see; fixed). `scripts/demo-meta.sh` then ran to the end: three backups published with one metadata node killed in turn, the fourth backup refused with only one of three nodes up (error: the metadata group did not answer, outcome unknown), `list` after restarting the nodes showing exactly the three published snapshots, the newest restoring identical to the source, and a GC dry run over the replicated catalog counting 120 live chunks. One wrong turn, kept on purpose: the *first* run of the demo used an old `bin/dedup` without the `meta` command, so every `meta` process exited at once and the whole demo silently used the directory catalog and "passed", including the no-majority step. The script now fails if a node exits after start, if there is nothing to kill, if `<repo>` holds any snapshot record (the binary ignored `DEDUP_META`), or if a backup succeeds without a metadata majority. One run of the demo, not a measurement of anything.
 
 **Limits, all of stage 3.**
 - The metadata group has no membership change and no snapshots, so its log and its replay time grow with every command. TCP carries no TLS or authentication: anyone who can reach the port can submit catalog commands.
