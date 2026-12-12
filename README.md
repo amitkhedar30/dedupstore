@@ -56,7 +56,7 @@ export DEDUP_META=$(scripts/meta.sh addrs)
 bin/dedup cluster-backup REPO SRCDIR "$NODES"
 ```
 
-`scripts/demo-meta.sh` runs a whole scenario: backups while metadata nodes are killed with SIGKILL, a refused backup when no majority is left, restart from the logs, restore, and a GC dry run. It checks its own preconditions and stops with a message if the binary is stale (`make build`).
+`scripts/demo-meta.sh` runs a whole scenario: backups while metadata nodes are killed with SIGKILL, a refused backup when no majority is left, restart from the logs, restore, and a GC dry run. It checks its own preconditions and stops with a message if the binary is stale (`make build`). It has been run end to end on the author's machine (see design.md, 3c).
 
 ## Simulators
 
